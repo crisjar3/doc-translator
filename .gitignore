@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/**
+venv/
+env/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+
+# App runtime data
+output/
+tmp/
+*.log
+*.err.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.doc_translator_jobs/
+
+# Local offline models
+models/
+
+# Rendered / generated documents
+*.es.pdf
+*.optimized.pdf
+*.email.pdf
+*.qa.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
