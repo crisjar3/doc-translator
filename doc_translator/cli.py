@@ -55,6 +55,9 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("keys", help="List which providers have an API key configured (masked).")
 
+    models = sub.add_parser("models", help="List available models per cloud provider.")
+    models.add_argument("--provider", choices=list(PROVIDER_CATALOG), default=None)
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
@@ -69,6 +72,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "keys":
         return list_keys(cfg)
+
+    if args.command == "models":
+        return list_models(args.provider)
 
     if args.command == "status":
         return print_status(args.out, args.job_id)
@@ -362,6 +368,22 @@ def list_keys(cfg) -> int:
     print("Configured API keys:")
     for key, spec in PROVIDER_CATALOG.items():
         print(f"  {key:<10} {mask_key(resolved_provider_key(cfg, key)):<16} ({spec.label})")
+    return 0
+
+
+def list_models(provider: str | None = None) -> int:
+    if provider is not None and provider not in PROVIDER_CATALOG:
+        print(f"Unknown provider: {provider}. Choices: {', '.join(PROVIDER_CATALOG)}")
+        return 2
+    selected = [provider] if provider else list(PROVIDER_CATALOG)
+    for key in selected:
+        spec = PROVIDER_CATALOG[key]
+        print(f"{key} ({spec.label}):")
+        models = spec.available_models or (spec.default_model,)
+        for model in models:
+            marker = "*" if model == spec.default_model else " "
+            print(f"  {marker} {model}")
+        print(f"    default: {spec.default_model}")
     return 0
 
 

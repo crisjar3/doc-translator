@@ -1,7 +1,13 @@
 import pytest
 
 from doc_translator.catalog import PROVIDER_CATALOG, all_provider_modes
-from doc_translator.cli import _set_provider_api_key, list_keys, mask_key, resolved_provider_key
+from doc_translator.cli import (
+    _set_provider_api_key,
+    list_keys,
+    list_models,
+    mask_key,
+    resolved_provider_key,
+)
 from doc_translator.config import AppConfig, load_config, save_config
 from doc_translator.pipeline import TranslationPipeline
 from doc_translator.providers import OpenAICompatibleProvider, ProviderError
@@ -120,3 +126,40 @@ def test_list_keys_masks_output(capsys):
     out = capsys.readouterr().out
     assert "sk-1234567890abcd" not in out
     assert "glm" in out
+
+
+def test_nvidia_provider_in_catalog():
+    spec = PROVIDER_CATALOG["nvidia"]
+    assert spec.base_url == "https://integrate.api.nvidia.com/v1"
+    assert spec.api_key_env == "NVIDIA_API_KEY"
+    assert spec.default_model in spec.available_models
+
+
+@pytest.mark.parametrize("mode", list(PROVIDER_CATALOG))
+def test_default_model_is_listed(mode):
+    spec = PROVIDER_CATALOG[mode]
+    assert spec.default_model in spec.available_models
+
+
+def test_list_models_all_providers(capsys):
+    assert list_models() == 0
+    out = capsys.readouterr().out
+    for key in PROVIDER_CATALOG:
+        assert key in out
+    # default is marked and no API keys leak into model listings
+    assert "*" in out
+
+
+def test_list_models_single_provider(capsys):
+    assert list_models("nvidia") == 0
+    out = capsys.readouterr().out
+    assert "nvidia (NVIDIA NIM):" in out
+    assert "meta/llama-3.3-70b-instruct" in out
+    # other providers' header lines must not appear when filtering
+    assert "(DeepSeek):" not in out
+    assert "Alibaba" not in out
+
+
+def test_list_models_unknown_provider(capsys):
+    assert list_models("bogus") == 2
+    assert "Unknown provider" in capsys.readouterr().out

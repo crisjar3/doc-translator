@@ -6,7 +6,7 @@ Desktop app and CLI for translating PDF/DOCX files to Spanish while preserving l
 
 - PDF with selectable text.
 - DOCX with paragraphs, tables, headers, footers, footnotes, endnotes, and comments XML parts.
-- DeepSeek API through an OpenAI-compatible `/chat/completions` endpoint.
+- Cloud providers through OpenAI-compatible `/chat/completions` endpoints: DeepSeek, GLM (Z.ai), Qwen (DashScope), and NVIDIA NIM.
 - Local OpenAI-compatible providers such as Ollama or LM Studio.
 - Offline NLLB translation through CTranslate2.
 - SQLite job state, translation cache, QA findings, and resumable progress.
@@ -25,10 +25,27 @@ py -3.12 -m venv .venv
 
 If `py` is unavailable, use any Python 3.11+ executable.
 
-## Configure DeepSeek
+## Configure a cloud provider
+
+List the cloud providers and the models each one offers:
 
 ```powershell
-.\.venv\Scripts\python.exe -m doc_translator.cli config --provider deepseek --api-key "YOUR_KEY" --model deepseek-v4-pro
+.\.venv\Scripts\python.exe -m doc_translator.cli models
+.\.venv\Scripts\python.exe -m doc_translator.cli models --provider nvidia
+```
+
+Save an API key for any provider into the unified key store, then check what is configured:
+
+```powershell
+.\.venv\Scripts\python.exe -m doc_translator.cli set-key --provider deepseek --api-key "YOUR_KEY"
+.\.venv\Scripts\python.exe -m doc_translator.cli set-key --provider nvidia --api-key "nvapi-..."
+.\.venv\Scripts\python.exe -m doc_translator.cli keys
+```
+
+Supported cloud providers: `deepseek`, `glm` (Z.ai), `qwen` (DashScope), `nvidia` (NIM). NVIDIA NIM gives free credits at [build.nvidia.com](https://build.nvidia.com/models); for Spanish output its strongest model is `deepseek-ai/deepseek-v4-pro`:
+
+```powershell
+.\.venv\Scripts\python.exe -m doc_translator.cli translate .\book.pdf --out .\translated --provider nvidia --model deepseek-ai/deepseek-v4-pro
 ```
 
 For a local provider:
