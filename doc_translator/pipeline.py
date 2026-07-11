@@ -24,6 +24,7 @@ from .providers import (
     ProviderError,
     TranslatorProvider,
 )
+from .quality import translation_quality_issues
 from .qa import qa_docx, qa_pdf, write_qa_report
 from .storage import Storage
 
@@ -663,6 +664,7 @@ class TranslationPipeline:
                 started = time.monotonic()
                 try:
                     results = provider.translate_segments(batch)
+                    validate_translation_batch(batch, results, provider)
                     duration_ms = int((time.monotonic() - started) * 1000)
                     worker_storage.record_provider_attempt(
                         job_id,
@@ -779,6 +781,7 @@ class TranslationPipeline:
             started = time.monotonic()
             try:
                 results = provider.translate_segments(batch)
+                validate_translation_batch(batch, results, provider)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 storage.record_provider_attempt(
                     job.id,
@@ -915,7 +918,12 @@ class TranslationPipeline:
 
     def _run_qa(self, input_path: Path, output_path: Path, findings: list[QaFinding]) -> dict:
         if output_path.suffix.lower() == ".pdf":
-            return qa_pdf(input_path, output_path, findings)
+            return qa_pdf(
+                input_path,
+                output_path,
+                findings,
+                allow_page_growth=self.config.pdf_layout_mode == "reflow",
+            )
         if output_path.suffix.lower() == ".docx":
             return qa_docx(output_path, findings, self.config.enable_word_qa)
         return {"qa": "skipped"}
@@ -1201,6 +1209,7 @@ def provider_config_fingerprint(config: AppConfig, provider: TranslatorProvider,
         "use_cache": options.use_cache,
         "write_cache": options.write_cache,
         "fresh": options.fresh,
+        "pdf_layout_mode": config.pdf_layout_mode,
     }
     return stable_hash(json.dumps(payload, sort_keys=True))
 
@@ -1223,6 +1232,31 @@ def fresh_output_dir(base_output_dir: Path, input_paths: list[Path]) -> Path:
 def slug_for_path(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
     return slug[:80] or "document"
+
+
+def validate_translation_batch(batch: list[Segment], results: list, provider: TranslatorProvider) -> None:
+    source_by_id = {segment.id: segment.text for segment in batch}
+    result_ids = {result.segment_id for result in results}
+    missing = set(source_by_id) - result_ids
+    if missing:
+        raise ProviderError(
+            f"Provider quality gate found {len(missing)} missing translation result(s).",
+            retryable=provider.name != "offline_mt",
+        )
+    for result in results:
+        source = source_by_id.get(result.segment_id)
+        if source is None:
+            raise ProviderError(
+                f"Provider returned unexpected segment id: {result.segment_id}",
+                retryable=provider.name != "offline_mt",
+            )
+        issues = translation_quality_issues(source, result.translated_text)
+        if issues:
+            raise ProviderError(
+                f"Translation quality gate rejected segment {result.segment_id}: "
+                + "; ".join(issues),
+                retryable=provider.name != "offline_mt",
+            )
 
 
 def is_retryable_provider_error(exc: Exception, provider: TranslatorProvider) -> bool:

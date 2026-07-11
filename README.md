@@ -2,7 +2,7 @@
 
 Desktop app and CLI for translating PDF/DOCX files to Spanish while preserving layout as much as possible.
 
-## What V1 Supports
+## What It Supports
 
 - PDF with selectable text.
 - DOCX with paragraphs, tables, headers, footers, footnotes, endnotes, and comments XML parts.
@@ -11,6 +11,7 @@ Desktop app and CLI for translating PDF/DOCX files to Spanish while preserving l
 - Offline NLLB translation through CTranslate2.
 - SQLite job state, translation cache, QA findings, and resumable progress.
 - QA reports next to the translated document.
+- PDF reflow that preserves typographic hierarchy and adds continuation pages instead of shrinking or clipping text.
 
 OCR, EPUB, PPTX, and XLSX are intentionally out of scope for V1.
 
@@ -65,8 +66,15 @@ batch counts, retry count, and ETA.
 Offline:
 
 ```powershell
-.\.venv\Scripts\python.exe -m doc_translator.cli translate .\book.pdf --out .\translated --provider offline_mt
+.\.venv\Scripts\python.exe -m doc_translator.cli translate .\book.pdf --out .\translated --provider offline_mt --pdf-layout reflow
 ```
+
+PDF layout modes:
+
+- `reflow` is the default. It keeps chapter headings and body typography consistent, flows body paragraphs together, and adds labeled continuation pages when Spanish needs more space.
+- `fixed` keeps the original page count and positions. Blocks that cannot fit are reported instead of being forced into tiny text.
+
+Offline NLLB uses the converted model's SentencePiece vocabulary directly. A quality gate rejects tokenizer artifacts, extreme length changes, missing results, and repeated phrase loops before translations are saved or composed.
 
 For tests or offline smoke checks:
 
@@ -88,8 +96,8 @@ Monitor or resume a long-running job:
 2. Segmenter creates stable text segments with IDs and layout metadata.
 3. Batch queue groups segments by character/count limits.
 4. Provider translates batches as JSON keyed by `segment_id` for LLM providers, or directly through NLLB for `offline_mt`.
-5. Composer writes `.es.pdf` or `.es.docx`.
-6. QA checks page counts, zip validity, layout warnings, and writes `*.qa.json`.
+5. Composer writes `.es.pdf` or `.es.docx`; PDF reflow may add continuation pages.
+6. QA checks page policy, Unicode, repetition, typography, zip validity, and writes `*.qa.json`.
 
 Large PDFs are processed as jobs with manifests and per-segment state. A 10,000-page book is not sent to the model as one payload; it is divided into pages, segments, batches, and shards.
 
@@ -107,4 +115,4 @@ The desktop UI reads this monitor every second, so it keeps showing where the jo
 .\scripts\run_tests.ps1
 ```
 
-The tests generate temporary PDF/DOCX fixtures and verify batching, provider parsing, cache reuse, DOCX package validity, PDF page count, scanned PDF detection, and end-to-end fake-provider translation.
+The tests generate temporary PDF/DOCX fixtures and verify batching, provider parsing, cache reuse, NLLB tokenization, translation quality gates, DOCX package validity, fixed/reflow PDF behavior, continuation pages, scanned PDF detection, and end-to-end fake-provider translation.

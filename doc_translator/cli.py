@@ -144,6 +144,7 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-chars-per-batch", type=int, default=None)
     parser.add_argument("--max-segments-per-batch", type=int, default=None)
     parser.add_argument("--cloud-concurrency", type=int, default=None)
+    parser.add_argument("--pdf-layout", choices=["reflow", "fixed"], default=None)
 
 
 def console_job_started(job_id: str, storage_path: Path) -> None:
@@ -279,7 +280,12 @@ def repair_pdf(output_dir: Path, job_id: str, output_path: Path | None, cfg) -> 
         print(f"Output: {target}")
         processor = PdfProcessor(cfg)
         repaired = processor.compose(job, segments, translations, findings, output_path=target)
-        metadata = qa_pdf(job.input_path, repaired, findings)
+        metadata = qa_pdf(
+            job.input_path,
+            repaired,
+            findings,
+            allow_page_growth=cfg.pdf_layout_mode == "reflow",
+        )
         metadata["repair"] = {
             "source_job_id": job.id,
             "segments": len(segments),
@@ -335,6 +341,8 @@ def apply_args(cfg, args) -> None:
         cfg.max_segments_per_batch = args.max_segments_per_batch
     if getattr(args, "cloud_concurrency", None) is not None:
         cfg.cloud_concurrency = args.cloud_concurrency
+    if getattr(args, "pdf_layout", None):
+        cfg.pdf_layout_mode = args.pdf_layout
 
 
 if __name__ == "__main__":

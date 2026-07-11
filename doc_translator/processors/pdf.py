@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 from collections import defaultdict
@@ -86,6 +87,23 @@ class RenderCandidate:
     min_size: float
     group_key: tuple[int, str, float]
     fit_size: float | None = None
+
+
+@dataclass(slots=True)
+class ReflowPagePlan:
+    flow_candidates: list[RenderCandidate]
+    top_headings: list[RenderCandidate]
+    fixed_candidates: list[RenderCandidate]
+    first_frames: list[tuple[float, float, float, float]]
+    continuation_frames: list[tuple[float, float, float, float]]
+
+
+@dataclass(slots=True)
+class PreparedReflowPage:
+    source_page: int
+    template: object
+    plan: ReflowPagePlan
+    profile: PdfStyleProfile
 
 
 @dataclass(slots=True)
@@ -246,6 +264,141 @@ class PdfProcessor:
         findings: list[QaFinding],
         output_path: Path | None = None,
     ) -> Path:
+        if self.config.pdf_layout_mode == "reflow":
+            return self._compose_reflow(job, segments, translations, findings, output_path)
+        return self._compose_fixed(job, segments, translations, findings, output_path)
+
+    def _compose_reflow(
+        self,
+        job: TranslationJob,
+        segments: list[Segment],
+        translations: dict[str, str],
+        findings: list[QaFinding],
+        output_path: Path | None = None,
+    ) -> Path:
+        fitz = _fitz()
+        output_path = output_path or job.output_dir / f"{job.input_path.stem}.es.pdf"
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        source = fitz.open(job.input_path)
+        output = fitz.open()
+        assets = PdfFontAssets.load(fitz)
+        page_segments: dict[int, list[Segment]] = defaultdict(list)
+        page_map: list[dict] = []
+        pending: list[PreparedReflowPage] = []
+        for segment in segments:
+            if segment.page is not None and segment.bbox and segment.id in translations:
+                page_segments[segment.page - 1].append(segment)
+
+        try:
+            for page_index in range(source.page_count):
+                template = fitz.open()
+                template.insert_pdf(source, from_page=page_index, to_page=page_index)
+                template_is_pending = False
+                try:
+                    template_page = template[0]
+                    selected = page_segments.get(page_index, [])
+                    if not selected:
+                        flush_reflow_sequence(pending, output, page_map, assets)
+                        output.insert_pdf(template)
+                        page_map.append(
+                            {
+                                "source_page": page_index + 1,
+                                "output_start": output.page_count,
+                                "output_end": output.page_count,
+                                "mode": "preserved",
+                            }
+                        )
+                        continue
+
+                    metadata = page_block_metadata(template_page)
+                    profile = style_profile_for_blocks(metadata.values())
+                    candidates, toc_candidates = build_render_candidates(
+                        page_index,
+                        template_page,
+                        selected,
+                        translations,
+                        metadata,
+                        profile,
+                    )
+                    plan = build_reflow_page_plan(template_page, candidates, toc_candidates, metadata.values())
+                    if plan is None:
+                        flush_reflow_sequence(pending, output, page_map, assets)
+                        render_fixed_page(template_page, candidates, toc_candidates, assets, findings)
+                        output.insert_pdf(template)
+                        page_map.append(
+                            {
+                                "source_page": page_index + 1,
+                                "output_start": output.page_count,
+                                "output_end": output.page_count,
+                                "mode": "fixed-fallback",
+                            }
+                        )
+                        continue
+
+                    if plan.top_headings and pending:
+                        flush_reflow_sequence(pending, output, page_map, assets)
+                    prepare_reflow_template_page(template_page, plan, assets, findings)
+                    pending.append(
+                        PreparedReflowPage(
+                            source_page=page_index + 1,
+                            template=template,
+                            plan=plan,
+                            profile=profile,
+                        )
+                    )
+                    template_is_pending = True
+                    if len(pending) >= max(1, self.config.shard_pages):
+                        flush_reflow_sequence(pending, output, page_map, assets)
+                finally:
+                    if not template_is_pending:
+                        template.close()
+
+            flush_reflow_sequence(pending, output, page_map, assets)
+            output.set_metadata(source.metadata)
+            try:
+                navigation = copy_reflow_navigation(source, output, page_map)
+            except Exception as exc:
+                navigation = {"status": "failed", "error": str(exc)}
+                findings.append(
+                    QaFinding(
+                        severity="warning",
+                        kind="navigation_copy_failed",
+                        message="PDF bookmarks or links could not be fully preserved during reflow.",
+                        action="Review the PDF outline and internal links.",
+                    )
+                )
+            output.save(output_path, garbage=4, deflate=True)
+            manifest = {
+                "job_id": job.id,
+                "input": str(job.input_path),
+                "output": str(output_path),
+                "source_page_count": source.page_count,
+                "output_page_count": output.page_count,
+                "segments": len(segments),
+                "pdf_composer": "story-reflow-v2",
+                "page_map": page_map,
+                "navigation": navigation,
+            }
+            if job.workspace_dir:
+                write_json(job.workspace_dir / "job_manifest.json", manifest)
+                write_json(job.workspace_dir / "reflow_page_map.json", page_map)
+            return output_path
+        except Exception as exc:
+            raise ProcessorError(f"Failed to compose reflow PDF: {exc}") from exc
+        finally:
+            for prepared in pending:
+                prepared.template.close()
+            output.close()
+            source.close()
+
+    def _compose_fixed(
+        self,
+        job: TranslationJob,
+        segments: list[Segment],
+        translations: dict[str, str],
+        findings: list[QaFinding],
+        output_path: Path | None = None,
+    ) -> Path:
         fitz = _fitz()
         output_path = output_path or job.output_dir / f"{job.input_path.stem}.es.pdf"
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,6 +442,8 @@ class PdfProcessor:
                         if style == "toc"
                         else normalize_translation(translated_raw, preserve_lines=False)
                     )
+                    if style == "footer":
+                        translated = preserve_footer_page_label(segment.text, translated)
                     base_size = base_font_size(style, meta, profile)
                     min_size = minimum_font_size(style, base_size)
                     group_key = (
@@ -361,6 +516,462 @@ class PdfProcessor:
             raise ProcessorError(f"Failed to compose PDF: {exc}") from exc
         finally:
             doc.close()
+
+
+def build_render_candidates(
+    page_index: int,
+    page,
+    segments: list[Segment],
+    translations: dict[str, str],
+    metadata: dict[int, PdfBlockMeta],
+    profile: PdfStyleProfile,
+) -> tuple[list[RenderCandidate], list[RenderCandidate]]:
+    candidates: list[RenderCandidate] = []
+    toc_candidates: list[RenderCandidate] = []
+    for segment in segments:
+        meta = metadata_for_segment(segment, metadata, page.rect)
+        translated_raw = normalize_translation(translations[segment.id], preserve_lines=True)
+        if not translated_raw:
+            continue
+        style = classify_block(meta, segment.text, page_index + 1, profile)
+        translated = translated_raw if style == "toc" else normalize_translation(translated_raw)
+        if style == "footer":
+            translated = preserve_footer_page_label(segment.text, translated)
+        base_size = base_font_size(style, meta, profile)
+        candidate = RenderCandidate(
+            segment=segment,
+            translated=translated,
+            meta=meta,
+            style=style,
+            fit_bbox=expanded_fit_bbox(style, meta, metadata.values()),
+            base_size=base_size,
+            min_size=minimum_font_size(style, base_size),
+            group_key=(
+                page_index,
+                style,
+                round(base_size if style != "heading" else meta.font_size, 1),
+            ),
+        )
+        if style == "toc":
+            toc_candidates.append(candidate)
+        else:
+            candidates.append(candidate)
+    return candidates, toc_candidates
+
+
+def render_fixed_page(
+    page,
+    candidates: list[RenderCandidate],
+    toc_candidates: list[RenderCandidate],
+    assets: PdfFontAssets,
+    findings: list[QaFinding],
+) -> None:
+    plan_candidates(page, candidates, assets, findings)
+    for candidate in toc_candidates:
+        if toc_candidate_fits(page, candidate, assets):
+            candidate.fit_size = candidate.base_size
+        else:
+            findings.append(
+                QaFinding(
+                    severity="warning",
+                    kind="layout_overflow",
+                    page=candidate.segment.page,
+                    bbox=candidate.segment.bbox,
+                    message="Table-of-contents block did not fit consistently inside the original PDF text box.",
+                    action="Original text was left untouched for this TOC block; review manually.",
+                )
+            )
+    planned = [candidate for candidate in candidates + toc_candidates if candidate.fit_size is not None]
+    if not planned:
+        return
+    fitz = assets.fitz
+    for candidate in planned:
+        page.add_redact_annot(fitz.Rect(candidate.segment.bbox), fill=(1, 1, 1))
+    page.apply_redactions(
+        images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+        graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0),
+    )
+    for candidate in planned:
+        if not render_candidate(page, candidate, assets, findings) and candidate.style != "toc":
+            findings.append(
+                QaFinding(
+                    severity="error",
+                    kind="layout_insert_failed",
+                    page=candidate.segment.page,
+                    bbox=candidate.segment.bbox,
+                    message="PDF HTML text insertion failed after fit check.",
+                    action="Review this block manually.",
+                )
+            )
+
+
+def build_reflow_page_plan(
+    page,
+    candidates: list[RenderCandidate],
+    toc_candidates: list[RenderCandidate],
+    metadata_values,
+) -> ReflowPagePlan | None:
+    if toc_candidates or page.rotation:
+        return None
+    top_headings = [candidate for candidate in candidates if is_top_heading(page, candidate)]
+    flow_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.style in {"body", "bullet_list", "heading"} and candidate not in top_headings
+    ]
+    fixed_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate not in flow_candidates
+        and candidate not in top_headings
+    ]
+    if not flow_candidates:
+        return None
+
+    body_like = [candidate for candidate in flow_candidates if candidate.style in {"body", "bullet_list"}]
+    geometry = body_like or flow_candidates
+    x0s = [candidate.meta.bbox[0] for candidate in geometry]
+    x1s = [candidate.meta.bbox[2] for candidate in geometry]
+    if max(x0s) - min(x0s) > 24:
+        return None
+
+    x0 = min(x0s)
+    x1 = max(x1s)
+    y0 = min(candidate.meta.bbox[1] for candidate in flow_candidates)
+    if top_headings:
+        heading_bottom = max(candidate.meta.bbox[3] for candidate in top_headings)
+        y0 = max(heading_bottom + 44.0, y0 - 48.0)
+    source_bottom = max(candidate.meta.bbox[3] for candidate in flow_candidates)
+    metadata_list = list(metadata_values)
+    footer_tops = [meta.bbox[1] for meta in metadata_list if is_footer(meta)]
+    footer_top = min(footer_tops) if footer_tops else page.rect.height - 40
+    y1 = min(footer_top - 10, max(source_bottom, page.rect.height - 58))
+    if x1 - x0 < 80 or y1 - y0 < 30:
+        return None
+
+    flow_rect = assets_rect(page, (x0, y0, x1, y1))
+    for block in page.get_text("dict").get("blocks", []):
+        if block.get("type") == 0 or not block.get("bbox"):
+            continue
+        if flow_rect.intersects(assets_rect(page, tuple(block["bbox"]))):
+            return None
+
+    continuation_top = max(54.0, page.rect.height * 0.085)
+    continuation_bottom = page.rect.height - 52.0
+    return ReflowPagePlan(
+        flow_candidates=sorted(flow_candidates, key=lambda candidate: candidate.segment.order),
+        top_headings=sorted(top_headings, key=lambda candidate: candidate.segment.order),
+        fixed_candidates=fixed_candidates,
+        first_frames=[tuple(flow_rect)],
+        continuation_frames=[(x0, continuation_top, x1, continuation_bottom)],
+    )
+
+
+def assets_rect(page, bbox):
+    return page.rect.__class__(bbox)
+
+
+def is_top_heading(page, candidate: RenderCandidate) -> bool:
+    if candidate.style != "heading" or candidate.meta.bbox[1] > page.rect.height * 0.35:
+        return False
+    source = " ".join(candidate.segment.text.split())
+    sizes = [line.font_size for line in candidate.meta.lines]
+    has_size_hierarchy = len(sizes) >= 2 and max(sizes) - min(sizes) >= 2.0
+    return has_size_hierarchy or bool(re.match(r"(?i)^(chapter|part|appendix)\b", source))
+
+
+def prepare_reflow_template_page(
+    page,
+    plan: ReflowPagePlan,
+    assets: PdfFontAssets,
+    findings: list[QaFinding],
+) -> None:
+    fitz = assets.fitz
+    plan_candidates(page, plan.fixed_candidates, assets, findings)
+    planned_fixed = [candidate for candidate in plan.fixed_candidates if candidate.fit_size is not None]
+    for candidate in plan.flow_candidates + plan.top_headings + planned_fixed:
+        page.add_redact_annot(fitz.Rect(candidate.segment.bbox), fill=(1, 1, 1))
+    page.apply_redactions(
+        images=getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0),
+        graphics=getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0),
+    )
+    for candidate in plan.top_headings:
+        if not render_heading_block(page, candidate, assets, dry_run=False):
+            findings.append(
+                QaFinding(
+                    severity="warning",
+                    kind="heading_layout_failed",
+                    page=candidate.segment.page,
+                    bbox=candidate.segment.bbox,
+                    message="Translated chapter heading could not preserve the source hierarchy.",
+                    action="Review this heading manually.",
+                )
+            )
+    for candidate in planned_fixed:
+        if not render_candidate(page, candidate, assets, findings):
+            findings.append(
+                QaFinding(
+                    severity="warning",
+                    kind="layout_insert_failed",
+                    page=candidate.segment.page,
+                    bbox=candidate.segment.bbox,
+                    message="A fixed-position block could not be inserted during PDF reflow.",
+                    action="Review this block manually.",
+                )
+            )
+
+
+def flush_reflow_sequence(
+    prepared_pages: list[PreparedReflowPage],
+    output,
+    page_map: list[dict],
+    assets: PdfFontAssets,
+) -> None:
+    if not prepared_pages:
+        return
+    layer = None
+    sequence_map: list[dict] = []
+    try:
+        layer = render_flow_sequence(prepared_pages, assets)
+        for layer_index, prepared in enumerate(prepared_pages):
+            template_page = prepared.template[0]
+            output_page = output.new_page(
+                width=template_page.rect.width,
+                height=template_page.rect.height,
+            )
+            output_page.draw_rect(output_page.rect, color=None, fill=(1, 1, 1), overlay=False)
+            output_page.show_pdf_page(output_page.rect, prepared.template, 0, overlay=True)
+            output_page.show_pdf_page(output_page.rect, layer, layer_index, overlay=True)
+            mapping = {
+                "source_page": prepared.source_page,
+                "output_start": output.page_count,
+                "output_end": output.page_count,
+                "mode": "reflow",
+            }
+            page_map.append(mapping)
+            sequence_map.append(mapping)
+
+        last = prepared_pages[-1]
+        for layer_index in range(len(prepared_pages), layer.page_count):
+            template_page = last.template[0]
+            continuation = output.new_page(
+                width=template_page.rect.width,
+                height=template_page.rect.height,
+            )
+            continuation.draw_rect(
+                continuation.rect,
+                color=None,
+                fill=(1, 1, 1),
+                overlay=False,
+            )
+            continuation.show_pdf_page(continuation.rect, layer, layer_index, overlay=True)
+            continuation_index = layer_index - len(prepared_pages) + 1
+            draw_continuation_chrome(
+                continuation,
+                last.source_page,
+                continuation_index,
+                output.page_count,
+                last.plan.continuation_frames[0],
+                assets,
+            )
+        if sequence_map:
+            sequence_map[-1]["output_end"] = output.page_count
+            if output.page_count > sequence_map[-1]["output_start"]:
+                sequence_map[-1]["mode"] = "reflow+continuation"
+    finally:
+        if layer is not None:
+            layer.close()
+        for prepared in prepared_pages:
+            prepared.template.close()
+        prepared_pages.clear()
+
+
+def copy_reflow_navigation(source, output, page_map: list[dict]) -> dict:
+    fitz = _fitz()
+    source_to_output = {
+        int(mapping["source_page"]) - 1: int(mapping["output_start"]) - 1
+        for mapping in page_map
+    }
+    source_modes = {
+        int(mapping["source_page"]) - 1: str(mapping.get("mode", ""))
+        for mapping in page_map
+    }
+    toc = source.get_toc(simple=True)
+    remapped_toc: list[list] = []
+    for level, title, source_page in toc:
+        target_page = source_page
+        if source_page > 0:
+            target_page = source_to_output.get(source_page - 1, source_page - 1) + 1
+        remapped_toc.append([level, title, target_page])
+    if remapped_toc:
+        output.set_toc(remapped_toc)
+
+    links_copied = 0
+    for source_page_index, output_page_index in source_to_output.items():
+        if not source_modes.get(source_page_index, "").startswith("reflow"):
+            continue
+        for link in source[source_page_index].get_links():
+            kind = link.get("kind")
+            payload = {"kind": kind, "from": link.get("from")}
+            if kind == fitz.LINK_GOTO:
+                target = link.get("page", -1)
+                if target < 0:
+                    continue
+                payload["page"] = source_to_output.get(target, target)
+                if link.get("to") is not None:
+                    payload["to"] = link["to"]
+                if link.get("zoom") is not None:
+                    payload["zoom"] = link["zoom"]
+            elif kind == fitz.LINK_URI and link.get("uri"):
+                payload["uri"] = link["uri"]
+            elif kind == fitz.LINK_LAUNCH and link.get("file"):
+                payload["file"] = link["file"]
+            else:
+                continue
+            output[output_page_index].insert_link(payload)
+            links_copied += 1
+    return {
+        "status": "preserved",
+        "bookmarks": len(remapped_toc),
+        "links_copied": links_copied,
+    }
+
+
+def render_flow_sequence(
+    prepared_pages: list[PreparedReflowPage],
+    assets: PdfFontAssets,
+):
+    fitz = assets.fitz
+    candidates = [
+        candidate
+        for prepared in prepared_pages
+        for candidate in prepared.plan.flow_candidates
+    ]
+    html = flow_story_html(candidates)
+    body_sizes = [
+        candidate.base_size
+        for candidate in candidates
+        if candidate.style in {"body", "bullet_list"}
+    ]
+    profile_sizes = [prepared.profile.body_size for prepared in prepared_pages]
+    body_size = float(median(body_sizes or profile_sizes))
+    line_heights = [candidate.meta.line_height for candidate in candidates]
+    line_height = min(1.3, max(1.08, float(median(line_heights)) if line_heights else 1.18))
+    heading_size = max(body_size * 1.35, 12.0)
+    css = (
+        f"{assets.css}\n"
+        "body { margin:0; padding:0; }\n"
+        f"p {{ margin:0 0 4.2pt 0; padding:0; font-family:{assets.body_family}; "
+        f"font-size:{body_size:.3f}pt; line-height:{line_height:.3f}; color:#000000; "
+        "text-align:left; }\n"
+        f"h2 {{ margin:7pt 0 4pt 0; padding:0; font-family:{assets.narrow_family}; "
+        f"font-size:{heading_size:.3f}pt; line-height:1.1; font-weight:bold; color:#000000; }}\n"
+        "p.bullet { margin-left:13pt; text-indent:-10pt; text-align:left; }\n"
+        "span.marker { font-family:sans-serif; }\n"
+    )
+    buffer = io.BytesIO()
+    writer = fitz.DocumentWriter(buffer)
+    story = fitz.Story(html=html, user_css=css, archive=assets.archive)
+    more = 1
+    try:
+        for prepared in prepared_pages:
+            page_rect = prepared.template[0].rect
+            device = writer.begin_page(page_rect)
+            made_progress = False
+            if more:
+                for frame in prepared.plan.first_frames:
+                    more, filled = story.place(frame)
+                    story.draw(device)
+                    made_progress = made_progress or not fitz.Rect(filled).is_empty
+                    if not more:
+                        break
+            writer.end_page()
+            if more and not made_progress:
+                raise ProcessorError("Reflow could not place the next text fragment in the available frame.")
+
+        continuation_count = 0
+        last = prepared_pages[-1]
+        while more:
+            if continuation_count >= 12:
+                raise ProcessorError("Reflow exceeded 12 continuation pages for one page sequence.")
+            page_rect = last.template[0].rect
+            device = writer.begin_page(page_rect)
+            made_progress = False
+            for frame in last.plan.continuation_frames:
+                more, filled = story.place(frame)
+                story.draw(device)
+                made_progress = made_progress or not fitz.Rect(filled).is_empty
+                if not more:
+                    break
+            writer.end_page()
+            if more and not made_progress:
+                raise ProcessorError("Reflow could not place continuation text in the available frame.")
+            continuation_count += 1
+    finally:
+        writer.close()
+    return fitz.open("pdf", buffer.getvalue())
+
+
+def flow_story_html(candidates: list[RenderCandidate]) -> str:
+    parts = ["<body>"]
+    for candidate in candidates:
+        text = printable_text(candidate.translated)
+        if not text:
+            continue
+        if candidate.style == "heading":
+            parts.append(f"<h2>{text_to_html(text)}</h2>")
+        elif candidate.style == "bullet_list":
+            marker, body = split_bullet(text)
+            marker = marker or "\u2022"
+            parts.append(
+                f'<p class="bullet"><span class="marker">{text_to_html(marker)}</span> '
+                f"{text_to_html(body)}</p>"
+            )
+        else:
+            parts.append(f"<p>{text_to_html(text)}</p>")
+    parts.append("</body>")
+    return "".join(parts)
+
+
+def draw_continuation_chrome(
+    page,
+    source_page: int,
+    continuation_index: int,
+    output_page: int,
+    frame: tuple[float, float, float, float],
+    assets: PdfFontAssets,
+) -> None:
+    fitz = assets.fitz
+    rect = fitz.Rect(frame)
+    rule_color = (0.45, 0.45, 0.45)
+    page.draw_line((rect.x0, rect.y0 - 11), (rect.x1, rect.y0 - 11), color=rule_color, width=0.5)
+    insert_html_text(
+        page,
+        fitz.Rect(rect.x0, max(8, rect.y0 - 30), rect.x1, rect.y0 - 13),
+        f"Continuaci\u00f3n de la p\u00e1gina original {source_page} ({continuation_index})",
+        family=assets.sans_family,
+        size=8.0,
+        color="#555555",
+        line_height=1.0,
+        assets=assets,
+    )
+    page.draw_line(
+        (rect.x0, page.rect.height - 38),
+        (rect.x1, page.rect.height - 38),
+        color=rule_color,
+        width=0.5,
+    )
+    insert_html_text(
+        page,
+        fitz.Rect(rect.x0, page.rect.height - 35, rect.x1, page.rect.height - 18),
+        str(output_page),
+        family=assets.sans_family,
+        size=7.5,
+        color="#333333",
+        line_height=1.0,
+        assets=assets,
+        align="right",
+    )
 
 
 def page_block_metadata(page) -> dict[int, PdfBlockMeta]:
@@ -630,7 +1241,7 @@ def minimum_font_size(style: str, base_size: float) -> float:
         floor = 11.0 if base_size >= 14.0 else 8.0
         return min(base_size, max(floor, base_size * 0.72))
     if style == "footer":
-        return max(6.0, base_size * 0.82)
+        return max(5.5, base_size * 0.72)
     if style == "caption":
         return max(5.8, base_size * 0.78)
     if style == "bullet_list":
@@ -712,7 +1323,136 @@ def render_candidate(
         return render_bullet_list(page, candidate, assets, size, dry_run)
     if style == "toc":
         return render_toc_block(page, candidate, assets, findings, dry_run)
+    if style == "heading" and len(candidate.meta.lines) > 1:
+        return render_heading_block(page, candidate, assets, dry_run)
     return render_text_block(page, candidate, assets, size, dry_run)
+
+
+def render_heading_block(
+    page,
+    candidate: RenderCandidate,
+    assets: PdfFontAssets,
+    dry_run: bool,
+) -> bool:
+    lines = [line for line in candidate.meta.lines if line.text.strip()]
+    if len(lines) < 2:
+        return render_text_block(
+            page,
+            candidate,
+            assets,
+            candidate.fit_size or candidate.base_size,
+            dry_run,
+        )
+    translated_lines = split_heading_translation([line.text for line in lines], candidate.translated)
+    if not translated_lines:
+        return False
+
+    fitz = assets.fitz
+    is_top = candidate.meta.bbox[1] < candidate.meta.page_height * 0.35
+    align = "right" if is_top and candidate.meta.bbox[0] > candidate.meta.page_width * 0.18 else "left"
+    ok = True
+    for index, translated_line in enumerate(translated_lines):
+        source_line = lines[min(index, len(lines) - 1)]
+        rect = fitz.Rect(source_line.bbox)
+        rect.x0 = min(rect.x0, candidate.fit_bbox[0])
+        if index == len(translated_lines) - 1:
+            rect.y1 = max(rect.y1 + 1, candidate.fit_bbox[3])
+        else:
+            rect.y1 += 2
+        base_size = source_line.font_size
+        min_size = max(8.0, base_size * 0.78)
+        chosen = choose_heading_line_size(
+            page,
+            rect,
+            translated_line,
+            base_size,
+            min_size,
+            align,
+            assets,
+            candidate.meta,
+        )
+        if chosen is None:
+            return False
+        ok = ok and insert_html_text(
+            page,
+            rect,
+            translated_line,
+            family=assets.narrow_family,
+            size=chosen,
+            color=color_hex(candidate.meta.color),
+            line_height=1.05,
+            assets=assets,
+            align=align,
+            dry_run=dry_run,
+            font_weight="bold",
+        )
+    return ok
+
+
+def split_heading_translation(source_lines: list[str], translated: str) -> list[str]:
+    normalized = printable_text(translated)
+    if not normalized:
+        return []
+    if len(source_lines) < 2:
+        return [normalized]
+    chapter_match = re.match(
+        r"(?i)^(cap[i\u00ed]tulo|parte|ap[e\u00e9]ndice)\s+(?:\d+|[ivxlcdm]+)\b[\s:.-]*",
+        normalized,
+    )
+    if chapter_match:
+        label = chapter_match.group(0).strip(" .:-")
+        title = normalized[chapter_match.end() :].strip()
+        return [label, title] if title else [label]
+
+    words = normalized.split()
+    if len(words) < 2:
+        return [normalized]
+    source_lengths = [max(1, len(printable_text(line))) for line in source_lines]
+    total_source = sum(source_lengths)
+    result: list[str] = []
+    cursor = 0
+    for index, source_length in enumerate(source_lengths[:-1]):
+        remaining_lines = len(source_lengths) - index - 1
+        target = max(1, round(len(words) * source_length / total_source))
+        target = min(target, len(words) - cursor - remaining_lines)
+        result.append(" ".join(words[cursor : cursor + target]))
+        cursor += target
+    result.append(" ".join(words[cursor:]))
+    return [line for line in result if line]
+
+
+def choose_heading_line_size(
+    page,
+    rect,
+    text: str,
+    base_size: float,
+    min_size: float,
+    align: str,
+    assets: PdfFontAssets,
+    meta: PdfBlockMeta,
+) -> float | None:
+    fitz = assets.fitz
+    for size in font_size_steps(base_size, min_size):
+        scratch = fitz.open()
+        try:
+            scratch_page = scratch.new_page(width=meta.page_width, height=meta.page_height)
+            if insert_html_text(
+                scratch_page,
+                rect,
+                text,
+                family=assets.narrow_family,
+                size=size,
+                color=color_hex(meta.color),
+                line_height=1.05,
+                assets=assets,
+                align=align,
+                dry_run=True,
+                font_weight="bold",
+            ):
+                return size
+        finally:
+            scratch.close()
+    return None
 
 
 def render_text_block(
@@ -906,6 +1646,7 @@ def insert_html_text(
     assets: PdfFontAssets,
     align: str = "left",
     dry_run: bool = False,
+    font_weight: str = "normal",
 ) -> bool:
     if rect.width <= 1 or rect.height <= 1:
         return False
@@ -914,7 +1655,8 @@ def insert_html_text(
         f"{assets.css}\n"
         "body { margin:0; padding:0; }\n"
         f"p {{ margin:0; padding:0; font-family:{family}; font-size:{size:.3f}pt; "
-        f"line-height:{line_height:.3f}; color:{color}; text-align:{align}; }}\n"
+        f"line-height:{line_height:.3f}; color:{color}; text-align:{align}; "
+        f"font-weight:{font_weight}; }}\n"
     )
     spare_height, scale = page.insert_htmlbox(
         rect,
@@ -1000,9 +1742,9 @@ def horizontal_overlap(a: tuple[float, float, float, float], b: tuple[float, flo
 
 
 def font_family_for(style: str, assets: PdfFontAssets) -> str:
-    if style in {"heading", "toc_heading"}:
+    if style in {"heading", "toc_heading", "footer"}:
         return assets.narrow_family
-    if style in {"caption", "footer"}:
+    if style == "caption":
         return assets.sans_family
     return assets.body_family
 
@@ -1019,6 +1761,11 @@ def normalize_pdf_text(text: str, bbox: tuple[float, float, float, float] | None
 
 def normalize_translation(text: str, preserve_lines: bool = False) -> str:
     cleaned = text.translate(DASH_TRANSLATION).replace("\r", "\n")
+    cleaned = re.sub(
+        r"(?<=[a-z\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f10-9][.!?])(?=[A-Z\u00c1\u00c9\u00cd\u00d3\u00da\u00dc\u00d1\u00bf\u00a1])",
+        " ",
+        cleaned,
+    )
     if preserve_lines:
         lines = [" ".join(line.split()) for line in cleaned.split("\n")]
         return "\n".join(line for line in lines if line).strip()
@@ -1029,6 +1776,36 @@ def printable_text(text: str, multiline: bool = False) -> str:
     if multiline:
         return "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
     return " ".join(text.split())
+
+
+def preserve_footer_page_label(source: str, translated: str) -> str:
+    source_text = printable_text(source)
+    translated_text = printable_text(translated)
+    leading = re.match(
+        r"(?i)^(?P<label>\d+|[ivxlcdm]+)(?:\s*[|\u00a6]\s*|\s+)(?P<body>.+)$",
+        source_text,
+    )
+    if leading:
+        label = leading.group("label")
+        body = re.sub(
+            r"(?i)^(?:\d+|[ivxlcdm]+)(?:\s*[|\u00a6]\s*|\s+)",
+            "",
+            translated_text,
+        ).strip()
+        return f"{label} | {body}" if body else label
+    trailing = re.match(
+        r"(?i)^(?P<body>.+?)(?:\s*[|\u00a6]\s*|\s+)(?P<label>\d+|[ivxlcdm]+)$",
+        source_text,
+    )
+    if trailing:
+        label = trailing.group("label")
+        body = re.sub(
+            r"(?i)(?:\s*[|\u00a6]\s*|\s+)(?:\d+|[ivxlcdm]+)$",
+            "",
+            translated_text,
+        ).strip()
+        return f"{body} | {label}" if body else label
+    return translated_text
 
 
 def text_to_html(text: str) -> str:

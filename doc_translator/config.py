@@ -9,6 +9,7 @@ from pathlib import Path
 APP_NAME = "doc-translator"
 
 
+
 @dataclass(slots=True)
 class AppConfig:
     deepseek_api_key: str = ""
@@ -34,6 +35,7 @@ class AppConfig:
     retry_base_seconds: float = 2.0
     retry_max_seconds: float = 30.0
     retry_jitter_seconds: float = 0.5
+    pdf_layout_mode: str = "reflow"
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -50,6 +52,7 @@ class AppConfig:
         )
         cfg.offline_device = os.environ.get("DOC_TRANSLATOR_OFFLINE_DEVICE", cfg.offline_device)
         cfg.offline_compute_type = os.environ.get("DOC_TRANSLATOR_OFFLINE_COMPUTE_TYPE", cfg.offline_compute_type)
+        cfg.pdf_layout_mode = os.environ.get("DOC_TRANSLATOR_PDF_LAYOUT", cfg.pdf_layout_mode)
         if os.environ.get("DOC_TRANSLATOR_MAX_BATCH_RETRIES"):
             cfg.max_batch_retries = int(os.environ["DOC_TRANSLATOR_MAX_BATCH_RETRIES"])
         return cfg

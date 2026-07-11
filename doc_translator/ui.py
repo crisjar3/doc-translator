@@ -222,6 +222,16 @@ class MainWindow(QMainWindow):
         self.provider_combo.setCurrentText(self.cfg.provider_mode)
         settings.addRow("Proveedor", self.provider_combo)
 
+        self.pdf_layout_combo = QComboBox()
+        self.pdf_layout_combo.addItem("Fluido (agrega paginas)", "reflow")
+        self.pdf_layout_combo.addItem("Fijo (mismas paginas)", "fixed")
+        layout_index = self.pdf_layout_combo.findData(self.cfg.pdf_layout_mode)
+        self.pdf_layout_combo.setCurrentIndex(max(0, layout_index))
+        self.pdf_layout_combo.setToolTip(
+            "Fluido conserva la jerarquia tipografica y crea paginas de continuacion cuando el texto crece."
+        )
+        settings.addRow("Layout PDF", self.pdf_layout_combo)
+
         self.api_key_edit = QLineEdit(self.cfg.deepseek_api_key)
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.api_key_edit.setPlaceholderText("DeepSeek API key")
@@ -420,6 +430,7 @@ class MainWindow(QMainWindow):
             return
 
         self.cfg.provider_mode = self.provider_combo.currentText()
+        self.cfg.pdf_layout_mode = self.pdf_layout_combo.currentData()
         self.cfg.deepseek_api_key = self.api_key_edit.text().strip()
         self.cfg.deepseek_model = self.model_edit.text().strip() or self.cfg.deepseek_model
         self.cfg.local_base_url = self.local_url_edit.text().strip() or self.cfg.local_base_url
