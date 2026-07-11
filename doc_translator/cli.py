@@ -5,6 +5,7 @@ import sys
 import threading
 from pathlib import Path
 
+from .catalog import PROVIDER_CATALOG, all_provider_modes
 from .config import load_config, save_config
 from .models import QaFinding
 from .pipeline import PipelineOptions, TranslationPipeline, format_duration, fresh_output_dir
@@ -48,6 +49,12 @@ def main(argv: list[str] | None = None) -> int:
     configure = sub.add_parser("config", help="Save default app configuration.")
     add_provider_args(configure)
 
+    setkey = sub.add_parser("set-key", help="Save an API key for a provider into the unified key store.")
+    setkey.add_argument("--provider", required=True, choices=list(PROVIDER_CATALOG))
+    setkey.add_argument("--api-key", required=True)
+
+    sub.add_parser("keys", help="List which providers have an API key configured (masked).")
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
@@ -56,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
         path = save_config(cfg)
         print(f"Config saved: {path}")
         return 0
+
+    if args.command == "set-key":
+        return set_key(cfg, args.provider, args.api_key)
+
+    if args.command == "keys":
+        return list_keys(cfg)
 
     if args.command == "status":
         return print_status(args.out, args.job_id)
@@ -130,9 +143,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def add_provider_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--provider", choices=["deepseek", "local", "offline_mt", "auto", "fake"], default=None)
-    parser.add_argument("--api-key", default=None, help="DeepSeek API key.")
+    parser.add_argument("--provider", choices=all_provider_modes(), default=None)
+    parser.add_argument("--api-key", default=None, help="API key for the selected cloud provider.")
     parser.add_argument("--model", default=None, help="Provider model name.")
+    parser.add_argument("--base-url", default=None, help="Override the base URL for the selected cloud provider.")
     parser.add_argument("--local-base-url", default=None)
     parser.add_argument("--offline-model-dir", default=None)
     parser.add_argument("--offline-tokenizer", default=None)
@@ -312,13 +326,62 @@ def jobs_db_path(output_dir: Path) -> Path:
     return output_dir.resolve() / ".doc_translator_jobs" / "jobs.sqlite"
 
 
+def mask_key(key: str) -> str:
+    if not key:
+        return "(not set)"
+    if len(key) <= 10:
+        return "*" * len(key)
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def _set_provider_api_key(cfg, provider: str, api_key: str) -> None:
+    if provider in PROVIDER_CATALOG:
+        cfg.api_keys[provider] = api_key
+        if provider == "deepseek":
+            cfg.deepseek_api_key = api_key
+    else:
+        cfg.deepseek_api_key = api_key
+
+
+def resolved_provider_key(cfg, provider: str) -> str:
+    key = cfg.api_keys.get(provider, "")
+    if not key and provider == "deepseek":
+        key = cfg.deepseek_api_key
+    return key
+
+
+def set_key(cfg, provider: str, api_key: str) -> int:
+    _set_provider_api_key(cfg, provider, api_key)
+    path = save_config(cfg)
+    print(f"API key for {provider} saved: {mask_key(api_key)}")
+    print(f"Config: {path}")
+    return 0
+
+
+def list_keys(cfg) -> int:
+    print("Configured API keys:")
+    for key, spec in PROVIDER_CATALOG.items():
+        print(f"  {key:<10} {mask_key(resolved_provider_key(cfg, key)):<16} ({spec.label})")
+    return 0
+
+
 def apply_args(cfg, args) -> None:
     if getattr(args, "provider", None):
         cfg.provider_mode = args.provider
+    target = getattr(args, "provider", None) or cfg.provider_mode
     if getattr(args, "api_key", None):
-        cfg.deepseek_api_key = args.api_key
+        _set_provider_api_key(cfg, target, args.api_key)
     if getattr(args, "model", None):
-        cfg.deepseek_model = args.model
+        if target in PROVIDER_CATALOG:
+            cfg.model_overrides[target] = args.model
+            if target == "deepseek":
+                cfg.deepseek_model = args.model
+        elif target == "local":
+            cfg.local_model = args.model
+        else:
+            cfg.deepseek_model = args.model
+    if getattr(args, "base_url", None) and target in PROVIDER_CATALOG:
+        cfg.base_url_overrides[target] = args.base_url
     if getattr(args, "local_base_url", None):
         cfg.local_base_url = args.local_base_url
     if getattr(args, "offline_model_dir", None):
