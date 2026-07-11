@@ -14,7 +14,11 @@ class RepetitionRun:
     repetitions: int
 
 
-def translation_quality_issues(source: str, translated: str) -> list[str]:
+def hard_translation_issues(source: str, translated: str) -> list[str]:
+    """Signals of genuinely corrupt output: empty text, tokenizer artifacts, repetition loops.
+
+    These indicate the translation is broken and should be rejected/retried.
+    """
     issues: list[str] = []
     normalized = " ".join(translated.split())
     if not normalized:
@@ -24,25 +28,6 @@ def translation_quality_issues(source: str, translated: str) -> list[str]:
     if artifacts:
         visible = ", ".join(repr(artifact) for artifact in artifacts)
         issues.append(f"tokenizer artifacts detected: {visible}")
-
-    ratio = len(normalized) / max(1, len(" ".join(source.split())))
-    if len(source.strip()) >= 80:
-        if ratio > 2.6:
-            issues.append(f"suspicious length expansion ({ratio:.2f}x)")
-        elif ratio < 0.16:
-            issues.append(f"suspiciously short translation ({ratio:.2f}x)")
-
-    if len(source.strip()) >= 160:
-        source_sentences = sentence_count(source)
-        translated_sentences = sentence_count(normalized)
-        if (
-            source_sentences >= 3
-            and translated_sentences < source_sentences
-            and (translated_sentences <= source_sentences - 2 or ratio < 0.82)
-        ):
-            issues.append(
-                f"possible omitted sentences ({translated_sentences}/{source_sentences} sentence endings)"
-            )
 
     source_run = longest_repetition_run(source)
     translated_run = longest_repetition_run(normalized)
@@ -54,6 +39,46 @@ def translation_quality_issues(source: str, translated: str) -> list[str]:
                 f"({translated_run.repetitions} consecutive times)"
             )
     return issues
+
+
+def soft_translation_warnings(source: str, translated: str) -> list[str]:
+    """Heuristic quality hints (length ratio, sentence-ending count).
+
+    These are unreliable for capable LLMs (abbreviations, merged sentences, and
+    Spanish punctuation routinely change the sentence-ending count), so callers
+    should surface them as QA warnings rather than reject the translation.
+    """
+    warnings: list[str] = []
+    normalized = " ".join(translated.split())
+    if not normalized:
+        return warnings
+
+    ratio = len(normalized) / max(1, len(" ".join(source.split())))
+    if len(source.strip()) >= 80:
+        if ratio > 2.6:
+            warnings.append(f"suspicious length expansion ({ratio:.2f}x)")
+        elif ratio < 0.16:
+            warnings.append(f"suspiciously short translation ({ratio:.2f}x)")
+
+    if len(source.strip()) >= 160:
+        source_sentences = sentence_count(source)
+        translated_sentences = sentence_count(normalized)
+        if (
+            source_sentences >= 3
+            and translated_sentences < source_sentences
+            and (translated_sentences <= source_sentences - 2 or ratio < 0.82)
+        ):
+            warnings.append(
+                f"possible omitted sentences ({translated_sentences}/{source_sentences} sentence endings)"
+            )
+    return warnings
+
+
+def translation_quality_issues(source: str, translated: str) -> list[str]:
+    """Combined strict gate (hard + soft). Used by the offline NLLB path, where the
+    heuristics were designed and where corrupt output is common.
+    """
+    return hard_translation_issues(source, translated) + soft_translation_warnings(source, translated)
 
 
 def sentence_count(text: str) -> int:

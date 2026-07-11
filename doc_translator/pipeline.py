@@ -25,7 +25,7 @@ from .providers import (
     ProviderError,
     TranslatorProvider,
 )
-from .quality import translation_quality_issues
+from .quality import hard_translation_issues, soft_translation_warnings
 from .qa import qa_docx, qa_pdf, write_qa_report
 from .storage import Storage
 
@@ -203,7 +203,9 @@ class TranslationPipeline:
             storage.update_job_status(job.id, job.status)
             self._raise_if_cancelled(job, storage, cancel_event, tracker)
 
-            translated_count = self._translate_segments(storage, job, segments, provider, tracker, cancel_event)
+            translated_count = self._translate_segments(
+                storage, job, segments, provider, tracker, cancel_event, findings
+            )
             translations = storage.translations_for_job(job.id)
 
             tracker.update("compose", "Componiendo documento de salida", percent_phase=0)
@@ -343,7 +345,9 @@ class TranslationPipeline:
         provider: TranslatorProvider,
         tracker: ProgressTracker,
         cancel_event: threading.Event | None,
+        findings: list[QaFinding] | None = None,
     ) -> int:
+        findings = findings if findings is not None else []
         job.status = "translating"
         storage.update_job_status(job.id, job.status)
         tracker.event("info", "translation_started", "Translation started.", {"provider": provider.name, "model": provider.model})
@@ -427,7 +431,7 @@ class TranslationPipeline:
 
         if self._should_run_batches_concurrently(provider):
             translated_count = self._translate_batches_concurrently(
-                storage, job, segments, batches, provider, tracker, cancel_event, translated_count
+                storage, job, segments, batches, provider, tracker, cancel_event, translated_count, findings
             )
             batches_done = len(batches)
             batches_failed = 0
@@ -460,6 +464,7 @@ class TranslationPipeline:
                 for result in results:
                     segment = next(s for s in batch if s.id == result.segment_id)
                     storage.set_translation(result)
+                    record_translation_warnings(result, findings)
                     if self.options.write_cache:
                         storage.put_cache(
                             segment.source_hash,
@@ -519,7 +524,9 @@ class TranslationPipeline:
         tracker: ProgressTracker,
         cancel_event: threading.Event | None,
         translated_count: int,
+        findings: list[QaFinding] | None = None,
     ) -> int:
+        findings = findings if findings is not None else []
         max_workers = max(1, int(self.config.cloud_concurrency))
         max_workers = min(max_workers, len(batches))
         tracker.event(
@@ -583,6 +590,7 @@ class TranslationPipeline:
                     for result in task_result.results:
                         segment = segment_by_id[result.segment_id]
                         storage.set_translation(result)
+                        record_translation_warnings(result, findings)
                         if self.options.write_cache:
                             storage.put_cache(
                                 segment.source_hash,
@@ -1257,6 +1265,7 @@ def validate_translation_batch(batch: list[Segment], results: list, provider: Tr
             f"Provider quality gate found {len(missing)} missing translation result(s).",
             retryable=provider.name != "offline_mt",
         )
+    strict = provider.name == "offline_mt"
     for result in results:
         source = source_by_id.get(result.segment_id)
         if source is None:
@@ -1264,13 +1273,38 @@ def validate_translation_batch(batch: list[Segment], results: list, provider: Tr
                 f"Provider returned unexpected segment id: {result.segment_id}",
                 retryable=provider.name != "offline_mt",
             )
-        issues = translation_quality_issues(source, result.translated_text)
-        if issues:
+        hard = hard_translation_issues(source, result.translated_text)
+        if hard:
             raise ProviderError(
                 f"Translation quality gate rejected segment {result.segment_id}: "
-                + "; ".join(issues),
+                + "; ".join(hard),
                 retryable=provider.name != "offline_mt",
             )
+        soft = soft_translation_warnings(source, result.translated_text)
+        if not soft:
+            continue
+        if strict:
+            # The offline NLLB path keeps the strict gate the heuristics were designed for.
+            raise ProviderError(
+                f"Translation quality gate rejected segment {result.segment_id}: "
+                + "; ".join(soft),
+                retryable=False,
+            )
+        # Cloud LLMs are trusted: keep the translation, surface heuristics as QA warnings.
+        result.warnings.extend(soft)
+
+
+def record_translation_warnings(result, findings: list[QaFinding]) -> None:
+    """Turn soft, non-fatal quality hints attached to a result into QA warnings."""
+    for warning in getattr(result, "warnings", None) or []:
+        findings.append(
+            QaFinding(
+                severity="warning",
+                kind="translation_quality_soft",
+                message=f"Segment {result.segment_id}: {warning}",
+                action="Heuristic flag only; the translation is usually fine. Review if needed.",
+            )
+        )
 
 
 def is_retryable_provider_error(exc: Exception, provider: TranslatorProvider) -> bool:
