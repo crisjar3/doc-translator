@@ -16,11 +16,12 @@ from .config import AppConfig
 from .models import JobResult, ProgressSnapshot, QaFinding, Segment, TranslationJob, stable_hash, write_json
 from .processors import DocxProcessor, PdfProcessor
 from .processors.base import DocumentProcessor, ProcessorError
+from .catalog import get_spec
 from .providers import (
-    DeepSeekProvider,
     FakeProvider,
     LocalOpenAIProvider,
     OfflineNllbProvider,
+    OpenAICompatibleProvider,
     ProviderError,
     TranslatorProvider,
 )
@@ -903,18 +904,31 @@ class TranslationPipeline:
                 compute_type=self.config.offline_compute_type,
             )
         if mode == "auto":
-            if self.config.deepseek_api_key:
-                return DeepSeekProvider(
-                    api_key=self.config.deepseek_api_key,
-                    model=self.config.deepseek_model,
-                    base_url=self.config.deepseek_base_url,
-                )
-            return LocalOpenAIProvider(self.config.local_base_url, self.config.local_model)
-        return DeepSeekProvider(
-            api_key=self.config.deepseek_api_key,
-            model=self.config.deepseek_model,
-            base_url=self.config.deepseek_base_url,
-        )
+            mode = "deepseek" if self._resolve_api_key("deepseek") else "local"
+            if mode == "local":
+                return LocalOpenAIProvider(self.config.local_base_url, self.config.local_model)
+        return self._build_cloud_provider(mode)
+
+    def _build_cloud_provider(self, mode: str) -> TranslatorProvider:
+        spec = get_spec(mode)
+        if spec is None:
+            raise ProviderError(f"Unknown provider mode: {self.config.provider_mode}", retryable=False)
+        api_key = self._resolve_api_key(mode)
+        if not api_key:
+            raise ProviderError(
+                f"{spec.label} requires an API key. Set it with: "
+                f"doc-translator set-key --provider {mode} --api-key <key>",
+                retryable=False,
+            )
+        base_url = self.config.base_url_overrides.get(mode) or spec.base_url
+        model = self.config.model_overrides.get(mode) or spec.default_model
+        return OpenAICompatibleProvider(name=mode, base_url=base_url, api_key=api_key, model=model)
+
+    def _resolve_api_key(self, mode: str) -> str:
+        key = self.config.api_keys.get(mode, "")
+        if not key and mode == "deepseek":
+            key = self.config.deepseek_api_key
+        return key
 
     def _run_qa(self, input_path: Path, output_path: Path, findings: list[QaFinding]) -> dict:
         if output_path.suffix.lower() == ".pdf":
