@@ -16,7 +16,7 @@ from .config import AppConfig
 from .models import JobResult, ProgressSnapshot, QaFinding, Segment, TranslationJob, stable_hash, write_json
 from .processors import DocxProcessor, PdfProcessor
 from .processors.base import DocumentProcessor, ProcessorError
-from .catalog import get_spec
+from .catalog import get_spec, is_catalog_provider
 from .providers import (
     FakeProvider,
     LocalOpenAIProvider,
@@ -509,10 +509,10 @@ class TranslationPipeline:
         return translated_count
 
     def _should_run_batches_concurrently(self, provider: TranslatorProvider) -> bool:
-        return (
-            provider.name in {"deepseek", "local", "fake"}
-            and max(1, int(self.config.cloud_concurrency)) > 1
-        )
+        # Any cloud catalog provider (deepseek, glm, qwen, nvidia, ...) plus local/fake are
+        # stateless per call and safe to run in parallel. offline_mt keeps its single-model path.
+        parallelizable = is_catalog_provider(provider.name) or provider.name in {"local", "fake"}
+        return parallelizable and max(1, int(self.config.cloud_concurrency)) > 1
 
     def _translate_batches_concurrently(
         self,

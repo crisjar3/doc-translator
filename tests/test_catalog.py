@@ -13,6 +13,12 @@ from doc_translator.pipeline import TranslationPipeline
 from doc_translator.providers import OpenAICompatibleProvider, ProviderError
 
 
+class _StubProvider:
+    def __init__(self, name: str):
+        self.name = name
+        self.model = "stub"
+
+
 @pytest.mark.parametrize("mode", list(PROVIDER_CATALOG))
 def test_build_cloud_provider_uses_catalog(mode):
     spec = PROVIDER_CATALOG[mode]
@@ -59,6 +65,19 @@ def test_auto_prefers_deepseek_when_key_present():
 def test_auto_falls_back_to_local_without_key():
     cfg = AppConfig(provider_mode="auto")
     assert TranslationPipeline(cfg).build_provider().name == "local"
+
+
+@pytest.mark.parametrize("provider_name", [*PROVIDER_CATALOG, "local", "fake"])
+def test_cloud_providers_run_in_parallel(provider_name):
+    pipeline = TranslationPipeline(AppConfig(cloud_concurrency=2))
+    assert pipeline._should_run_batches_concurrently(_StubProvider(provider_name)) is True
+
+
+def test_offline_and_single_concurrency_stay_sequential():
+    parallel = TranslationPipeline(AppConfig(cloud_concurrency=2))
+    assert parallel._should_run_batches_concurrently(_StubProvider("offline_mt")) is False
+    serial = TranslationPipeline(AppConfig(cloud_concurrency=1))
+    assert serial._should_run_batches_concurrently(_StubProvider("nvidia")) is False
 
 
 def test_all_provider_modes_include_specials():
