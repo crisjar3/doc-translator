@@ -43,11 +43,11 @@ PROVIDER_CATALOG: dict[str, CloudProviderSpec] = {
     "qwen": CloudProviderSpec(
         key="qwen",
         label="Qwen (Alibaba DashScope)",
-        base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
-        default_model="qwen-plus",
+        base_url="https://ws-7nqqixxir4uecxwj.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+        default_model="qwen3.7-max",
         api_key_env="QWEN_API_KEY",
         notes="100+ languages (Apache 2.0). Use qwen-turbo for cheaper runs.",
-        available_models=("qwen-plus", "qwen-turbo", "qwen-max", "qwen-mt-turbo"),
+        available_models=("qwen3.7-max", "qwen-turbo", "qwen-max", "qwen-mt-turbo"),
     ),
     "nvidia": CloudProviderSpec(
         key="nvidia",
@@ -61,6 +61,7 @@ PROVIDER_CATALOG: dict[str, CloudProviderSpec] = {
             "deepseek-ai/deepseek-v4-pro",
             "qwen/qwen3-32b",
             "zhipuai/glm-4.7",
+            "z-ai/glm-5.2",
         ),
     ),
 }
