@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from .models import QaFinding, TranslationJob, write_json
-from .quality import longest_repetition_run
+from .quality import is_monospace_font, longest_repetition_run
 
 
 def qa_report_path(job: TranslationJob) -> Path:
@@ -179,14 +179,6 @@ def extract_page_text_metrics(page) -> tuple[list[float], list[str]]:
                 if 6.0 <= size <= 13.5:
                     sizes.append(round(size, 1))
     return sizes, lines
-
-
-MONOSPACE_FONT_MARKERS = ("mono", "courier", "consolas", "menlo", "typewriter", "code")
-
-
-def is_monospace_font(font_name: str) -> bool:
-    lowered = font_name.lower()
-    return any(marker in lowered for marker in MONOSPACE_FONT_MARKERS)
 
 
 def suspicious_question_glyph(line: str) -> bool:

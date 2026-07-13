@@ -6,6 +6,12 @@ from dataclasses import dataclass
 
 TOKENIZER_ARTIFACTS = ("\u0120", "\u2581", "\ufffd", "\u00e2\u0122", "\u00c3\u201a")
 WORD_RE = re.compile(r"[^\W_]+(?:[-'][^\W_]+)*", re.UNICODE)
+MONOSPACE_FONT_MARKERS = ("mono", "courier", "consolas", "menlo", "typewriter", "code")
+
+
+def is_monospace_font(font_name: str) -> bool:
+    lowered = font_name.lower()
+    return any(marker in lowered for marker in MONOSPACE_FONT_MARKERS)
 
 
 @dataclass(frozen=True, slots=True)

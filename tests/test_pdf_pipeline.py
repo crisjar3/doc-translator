@@ -351,7 +351,7 @@ def test_pdf_reflow_keeps_footnote_area_clear(tmp_path):
         translated.close()
 
 
-def test_pdf_reflow_falls_back_when_obstacle_sits_mid_page(tmp_path):
+def test_pdf_reflow_keeps_mid_page_caption_in_flow(tmp_path):
     source = tmp_path / "midblock-source.pdf"
     output = tmp_path / "midblock-output.pdf"
     doc = fitz.open()
@@ -388,7 +388,108 @@ def test_pdf_reflow_falls_back_when_obstacle_sits_mid_page(tmp_path):
     import json
 
     page_map = json.loads((job.workspace_dir / "reflow_page_map.json").read_text(encoding="utf-8"))
-    assert page_map[0]["mode"] == "fixed-fallback"
+    assert page_map[0]["mode"].startswith("reflow")
+    translated = fitz.open(output)
+    try:
+        page_text = translated[0].get_text().replace("\xa0", " ").replace("\xad", "-")
+        assert "ES Figure 1-1" in page_text
+        assert "ES Body paragraph two" in page_text
+    finally:
+        translated.close()
+
+
+def test_pdf_reflow_fills_page_past_code_block_without_gap(tmp_path):
+    source = tmp_path / "code-source.pdf"
+    output = tmp_path / "code-output.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(72, 72, 540, 200),
+        "Intro paragraph before the listing with plenty of prose to reflow naturally.",
+        fontsize=10,
+        fontname="tiro",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 220, 540, 300),
+        "SELECT * FROM animals\nWHERE family = 'Sharks';",
+        fontsize=9,
+        fontname="cour",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 320, 540, 640),
+        "Closing paragraph after the listing that keeps flowing to the bottom of the page. "
+        "It has several sentences so the flow clearly continues past the code block area.",
+        fontsize=10,
+        fontname="tiro",
+    )
+    doc.save(source)
+    doc.close()
+
+    processor = PdfProcessor(AppConfig(provider_mode="fake", pdf_layout_mode="reflow"))
+    job = TranslationJob(input_path=source, output_dir=tmp_path, provider_mode="fake")
+    job.workspace_dir = tmp_path / "code-workspace"
+    segments = processor.extract_segments(job)
+    translations = {}
+    for segment in segments:
+        if "SELECT" in segment.text:
+            translations[segment.id] = segment.text
+        else:
+            translations[segment.id] = " ".join(f"palabra{i}" for i in range(150))
+
+    processor.compose(job, segments, translations, [], output_path=output)
+
+    import json
+
+    page_map = json.loads((job.workspace_dir / "reflow_page_map.json").read_text(encoding="utf-8"))
+    assert page_map[0]["mode"].startswith("reflow")
+    translated = fitz.open(output)
+    try:
+        first = translated[0]
+        page_text = first.get_text().replace("\xa0", " ")
+        assert "SELECT * FROM animals" in page_text
+        blocks = [
+            fitz.Rect(block["bbox"])
+            for block in first.get_text("dict").get("blocks", [])
+            if block.get("type") == 0
+        ]
+        deepest = max(block.y1 for block in blocks)
+        assert deepest > 400, f"page stops filling too early (deepest text at y={deepest:.0f})"
+    finally:
+        translated.close()
+
+
+def test_flow_story_merges_callout_markers():
+    from doc_translator.processors.pdf import flow_story_html, is_callout_marker
+
+    assert is_callout_marker("❶")
+    assert is_callout_marker("①")
+    assert not is_callout_marker("A1")
+    assert not is_callout_marker("- item")
+
+    meta = _block_meta(0, (72, 100, 540, 120))
+    from doc_translator.models import Segment as Seg
+    from doc_translator.processors.pdf import RenderCandidate
+
+    def candidate(text: str, style: str, order: int) -> RenderCandidate:
+        return RenderCandidate(
+            segment=Seg(id=f"s{order}", job_id="j", text=text, location="p1", order=order),
+            translated=text,
+            meta=meta,
+            style=style,
+            fit_bbox=meta.bbox,
+            base_size=10.0,
+            min_size=8.0,
+            group_key=(0, style, 10.0),
+        )
+
+    html = flow_story_html(
+        [
+            candidate("❶", "caption", 1),
+            candidate("El filtro considera solo tiburones.", "body", 2),
+        ]
+    )
+    assert html.count("<p") == 1
+    assert "&#10102;" in html and "El filtro" in html
 
 
 def test_extract_page_text_metrics_ignores_monospace_spans(tmp_path):

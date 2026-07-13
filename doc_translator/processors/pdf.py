@@ -10,6 +10,7 @@ from statistics import median
 
 from ..config import AppConfig
 from ..models import QaFinding, Segment, TranslationJob, write_json
+from ..quality import is_monospace_font
 from .base import DependencyMissingError, ProcessorError
 
 
@@ -114,6 +115,7 @@ class PdfFontAssets:
     body_family: str
     sans_family: str
     narrow_family: str
+    mono_family: str
 
     @classmethod
     def load(cls, fitz):
@@ -123,6 +125,7 @@ class PdfFontAssets:
         body_family = "serif"
         sans_family = "sans-serif"
         narrow_family = "sans-serif"
+        mono_family = "monospace"
 
         if font_dir:
             archive = fitz.Archive(str(font_dir))
@@ -159,6 +162,17 @@ class PdfFontAssets:
                 ],
                 font_dir,
             ) or sans_family
+            mono_family = add_font_family(
+                css_parts,
+                "ConsolasLocal",
+                [
+                    ("consola.ttf", ""),
+                    ("consolab.ttf", "font-weight:bold;"),
+                    ("consolai.ttf", "font-style:italic;"),
+                    ("consolaz.ttf", "font-weight:bold;font-style:italic;"),
+                ],
+                font_dir,
+            ) or mono_family
 
         return cls(
             fitz=fitz,
@@ -167,6 +181,7 @@ class PdfFontAssets:
             body_family=body_family,
             sans_family=sans_family,
             narrow_family=narrow_family,
+            mono_family=mono_family,
         )
 
 
@@ -439,7 +454,7 @@ class PdfProcessor:
                     style = classify_block(meta, segment.text, page_index + 1, profile)
                     translated = (
                         translated_raw
-                        if style == "toc"
+                        if style in {"toc", "code"}
                         else normalize_translation(translated_raw, preserve_lines=False)
                     )
                     if style == "footer":
@@ -534,7 +549,7 @@ def build_render_candidates(
         if not translated_raw:
             continue
         style = classify_block(meta, segment.text, page_index + 1, profile)
-        translated = translated_raw if style == "toc" else normalize_translation(translated_raw)
+        translated = translated_raw if style in {"toc", "code"} else normalize_translation(translated_raw)
         if style == "footer":
             translated = preserve_footer_page_label(segment.text, translated)
         base_size = base_font_size(style, meta, profile)
@@ -614,10 +629,14 @@ def build_reflow_page_plan(
     if toc_candidates or page.rotation:
         return None
     top_headings = [candidate for candidate in candidates if is_top_heading(page, candidate)]
+    # Everything in the text column travels with the flow (code listings, captions,
+    # and footnotes included) so pages fill continuously like a normal book. Only
+    # running footers stay at their fixed position.
+    flow_styles = {"body", "bullet_list", "heading", "caption", "code"}
     flow_candidates = [
         candidate
         for candidate in candidates
-        if candidate.style in {"body", "bullet_list", "heading"} and candidate not in top_headings
+        if candidate.style in flow_styles and candidate not in top_headings
     ]
     fixed_candidates = [
         candidate
@@ -641,22 +660,22 @@ def build_reflow_page_plan(
     if top_headings:
         heading_bottom = max(candidate.meta.bbox[3] for candidate in top_headings)
         y0 = max(heading_bottom + 44.0, y0 - 48.0)
-    source_bottom = max(candidate.meta.bbox[3] for candidate in flow_candidates)
     metadata_list = list(metadata_values)
     footer_tops = [meta.bbox[1] for meta in metadata_list if is_footer(meta)]
     footer_top = min(footer_tops) if footer_tops else page.rect.height - 40
-    y1 = min(footer_top - 10, max(source_bottom, page.rect.height - 58))
+    y1 = footer_top - 10
     if x1 - x0 < 80 or y1 - y0 < 30:
         return None
 
-    # Text blocks that stay at their original position (footnotes/captions rendered as
-    # fixed candidates, plus untranslated leftovers) are obstacles: the flow frame must
-    # never cover them or the reflowed body strikes through their text.
-    flow_numbers = {candidate.meta.number for candidate in flow_candidates}
-    flow_numbers.update(candidate.meta.number for candidate in top_headings)
+    # Untranslated leftover blocks keep their original position on the template, so
+    # they are obstacles: the flow frame must never cover them or the reflowed body
+    # strikes through their text.
+    candidate_numbers = {candidate.meta.number for candidate in flow_candidates}
+    candidate_numbers.update(candidate.meta.number for candidate in top_headings)
+    candidate_numbers.update(candidate.meta.number for candidate in fixed_candidates)
     span = y1 - y0
     for meta in metadata_list:
-        if meta.number in flow_numbers or is_footer(meta):
+        if meta.number in candidate_numbers or is_footer(meta):
             continue
         ob_y0, ob_y1 = meta.bbox[1], meta.bbox[3]
         if ob_y1 <= y0 or ob_y0 >= y1:
@@ -664,10 +683,10 @@ def build_reflow_page_plan(
         if horizontal_overlap((x0, y0, x1, y1), meta.bbox) < 0.05:
             continue
         if ob_y0 >= y0 + span * 0.6:
-            # Bottom-zone obstacle (typical footnote): stop the flow above it.
+            # Bottom-zone leftover: stop the flow above it.
             y1 = min(y1, ob_y0 - 6)
         else:
-            # Mid-page obstacle (caption, sidebar): reflow cannot avoid it safely.
+            # Mid-page leftover: reflow cannot avoid it safely.
             return None
     if y1 - y0 < 30:
         return None
@@ -881,6 +900,8 @@ def render_flow_sequence(
     line_heights = [candidate.meta.line_height for candidate in candidates]
     line_height = min(1.3, max(1.08, float(median(line_heights)) if line_heights else 1.18))
     heading_size = max(body_size * 1.35, 12.0)
+    code_size = max(6.5, body_size * 0.85)
+    caption_size = max(6.5, body_size * 0.8)
     css = (
         f"{assets.css}\n"
         "body { margin:0; padding:0; }\n"
@@ -890,6 +911,9 @@ def render_flow_sequence(
         f"h2 {{ margin:7pt 0 4pt 0; padding:0; font-family:{assets.narrow_family}; "
         f"font-size:{heading_size:.3f}pt; line-height:1.1; font-weight:bold; color:#000000; }}\n"
         "p.bullet { margin-left:13pt; text-indent:-10pt; text-align:left; }\n"
+        f"p.code {{ margin:1pt 0 1pt 14pt; font-family:{assets.mono_family}; "
+        f"font-size:{code_size:.3f}pt; line-height:1.25; }}\n"
+        f"p.caption {{ margin:5pt 0 5pt 0; font-size:{caption_size:.3f}pt; line-height:1.2; }}\n"
         "span.marker { font-family:sans-serif; }\n"
     )
     buffer = io.BytesIO()
@@ -937,23 +961,50 @@ def render_flow_sequence(
 
 def flow_story_html(candidates: list[RenderCandidate]) -> str:
     parts = ["<body>"]
+    pending_marker = ""
     for candidate in candidates:
-        text = printable_text(candidate.translated)
+        text = printable_text(candidate.translated, multiline=candidate.style == "code")
         if not text:
             continue
+        if candidate.style != "code" and is_callout_marker(text):
+            # Tiny circled-digit blocks belong to the paragraph that follows them;
+            # emitting them standalone leaves orphaned markers on the page.
+            pending_marker = text
+            continue
+        lead = ""
+        if pending_marker:
+            lead = f'<span class="marker">{text_to_html(pending_marker)}</span> '
+            pending_marker = ""
         if candidate.style == "heading":
-            parts.append(f"<h2>{text_to_html(text)}</h2>")
+            parts.append(f"<h2>{lead}{text_to_html(text)}</h2>")
         elif candidate.style == "bullet_list":
             marker, body = split_bullet(text)
             marker = marker or "\u2022"
             parts.append(
-                f'<p class="bullet"><span class="marker">{text_to_html(marker)}</span> '
+                f'<p class="bullet">{lead}<span class="marker">{text_to_html(marker)}</span> '
                 f"{text_to_html(body)}</p>"
             )
+        elif candidate.style == "code":
+            for line in text.split("\n"):
+                line_html = text_to_html(line) if line.strip() else "&nbsp;"
+                parts.append(f'<p class="code">{lead}{line_html}</p>')
+                lead = ""
+        elif candidate.style == "caption":
+            parts.append(f'<p class="caption">{lead}{text_to_html(text)}</p>')
         else:
-            parts.append(f"<p>{text_to_html(text)}</p>")
+            parts.append(f"<p>{lead}{text_to_html(text)}</p>")
+    if pending_marker:
+        parts.append(f'<p><span class="marker">{text_to_html(pending_marker)}</span></p>')
     parts.append("</body>")
     return "".join(parts)
+
+
+def is_callout_marker(text: str) -> bool:
+    """Detect enclosed-digit callout markers (\u2460-\u24ff, \u2776-\u2793) used by code annotations."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > 3:
+        return False
+    return all("\u2460" <= ch <= "\u24ff" or "\u2776" <= ch <= "\u2793" for ch in stripped)
 
 
 def draw_continuation_chrome(
@@ -1187,6 +1238,8 @@ def classify_block(
         return "footer"
     if meta and is_probable_toc(meta, text, page_number):
         return "toc"
+    if meta and is_code_block(meta):
+        return "code"
     if starts_with_bullet(text):
         return "bullet_list"
     if meta and is_bold_standalone_heading(meta, text, profile):
@@ -1202,6 +1255,20 @@ def is_footer(meta: PdfBlockMeta) -> bool:
     y0 = meta.bbox[1]
     height = meta.bbox[3] - meta.bbox[1]
     return y0 > meta.page_height * 0.88 and height < 24
+
+
+def is_code_block(meta: PdfBlockMeta) -> bool:
+    mono_chars = 0
+    total_chars = 0
+    for line in meta.lines:
+        for span in line.spans:
+            count = len(span.text.strip())
+            if not count:
+                continue
+            total_chars += count
+            if is_monospace_font(span.font):
+                mono_chars += count
+    return total_chars > 0 and mono_chars / total_chars >= 0.6
 
 
 def is_bold_standalone_heading(meta: PdfBlockMeta, text: str, profile: PdfStyleProfile) -> bool:
@@ -1772,6 +1839,8 @@ def font_family_for(style: str, assets: PdfFontAssets) -> str:
         return assets.narrow_family
     if style == "caption":
         return assets.sans_family
+    if style == "code":
+        return assets.mono_family
     return assets.body_family
 
 
