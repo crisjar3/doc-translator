@@ -649,6 +649,29 @@ def build_reflow_page_plan(
     if x1 - x0 < 80 or y1 - y0 < 30:
         return None
 
+    # Text blocks that stay at their original position (footnotes/captions rendered as
+    # fixed candidates, plus untranslated leftovers) are obstacles: the flow frame must
+    # never cover them or the reflowed body strikes through their text.
+    flow_numbers = {candidate.meta.number for candidate in flow_candidates}
+    flow_numbers.update(candidate.meta.number for candidate in top_headings)
+    span = y1 - y0
+    for meta in metadata_list:
+        if meta.number in flow_numbers or is_footer(meta):
+            continue
+        ob_y0, ob_y1 = meta.bbox[1], meta.bbox[3]
+        if ob_y1 <= y0 or ob_y0 >= y1:
+            continue
+        if horizontal_overlap((x0, y0, x1, y1), meta.bbox) < 0.05:
+            continue
+        if ob_y0 >= y0 + span * 0.6:
+            # Bottom-zone obstacle (typical footnote): stop the flow above it.
+            y1 = min(y1, ob_y0 - 6)
+        else:
+            # Mid-page obstacle (caption, sidebar): reflow cannot avoid it safely.
+            return None
+    if y1 - y0 < 30:
+        return None
+
     flow_rect = assets_rect(page, (x0, y0, x1, y1))
     for block in page.get_text("dict").get("blocks", []):
         if block.get("type") == 0 or not block.get("bbox"):
@@ -1720,13 +1743,16 @@ def text_column_right(meta: PdfBlockMeta, page_blocks) -> float:
 
 
 def next_block_y(meta: PdfBlockMeta, page_blocks) -> float | None:
+    # A low overlap threshold: any block below with even slight horizontal overlap
+    # (footnotes, separators, odd x-ranges) must stop downward expansion, otherwise
+    # translated text is drawn on top of it.
     best: float | None = None
     for other in page_blocks:
         if other.number == meta.number:
             continue
         if other.bbox[1] <= meta.bbox[1]:
             continue
-        if horizontal_overlap(meta.bbox, other.bbox) < 0.25:
+        if horizontal_overlap(meta.bbox, other.bbox) < 0.05:
             continue
         if best is None or other.bbox[1] < best:
             best = other.bbox[1]

@@ -171,10 +171,22 @@ def extract_page_text_metrics(page) -> tuple[list[float], list[str]]:
                 text = span.get("text", "")
                 if not in_body_zone or not text.strip() or not any(ch.isalpha() for ch in text):
                     continue
+                # Code listings legitimately use a smaller monospace face; comparing
+                # them against prose sizes produces false font-consistency warnings.
+                if is_monospace_font(str(span.get("font", ""))):
+                    continue
                 size = float(span.get("size", 0))
                 if 6.0 <= size <= 13.5:
                     sizes.append(round(size, 1))
     return sizes, lines
+
+
+MONOSPACE_FONT_MARKERS = ("mono", "courier", "consolas", "menlo", "typewriter", "code")
+
+
+def is_monospace_font(font_name: str) -> bool:
+    lowered = font_name.lower()
+    return any(marker in lowered for marker in MONOSPACE_FONT_MARKERS)
 
 
 def suspicious_question_glyph(line: str) -> bool:

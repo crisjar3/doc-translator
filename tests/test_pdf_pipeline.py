@@ -4,7 +4,9 @@ from doc_translator.config import AppConfig
 from doc_translator.models import TranslationJob, TranslationResult
 from doc_translator.pipeline import TranslationPipeline
 from doc_translator.processors.pdf import (
+    PdfBlockMeta,
     PdfProcessor,
+    next_block_y,
     normalize_translation,
     preserve_footer_page_label,
     split_bullet,
@@ -268,3 +270,151 @@ def test_pdf_reflow_carries_overflow_into_following_source_page(tmp_path):
         assert [item[2] for item in translated.get_toc()] == [1, 2]
     finally:
         translated.close()
+
+
+def _block_meta(number: int, bbox: tuple, page_width: float = 612, page_height: float = 792) -> PdfBlockMeta:
+    return PdfBlockMeta(
+        number=number,
+        bbox=bbox,
+        text="x",
+        lines=[],
+        font_size=10.0,
+        line_height=12.0,
+        color=0,
+        page_width=page_width,
+        page_height=page_height,
+    )
+
+
+def test_next_block_y_clamps_at_low_horizontal_overlap_neighbor():
+    meta = _block_meta(0, (72, 100, 300, 150))
+    slight_overlap = _block_meta(1, (285, 200, 540, 240))
+
+    assert next_block_y(meta, [meta, slight_overlap]) == 200
+
+
+def test_pdf_reflow_keeps_footnote_area_clear(tmp_path):
+    source = tmp_path / "footnote-source.pdf"
+    output = tmp_path / "footnote-output.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(72, 72, 540, 360),
+        "Body paragraph one with plenty of words to become a body block on this page. "
+        "It keeps going with a second sentence so the block is clearly prose.",
+        fontsize=10,
+        fontname="tiro",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 620, 540, 660),
+        "i. A footnote about impedance mismatch that explains the borrowed term.",
+        fontsize=7,
+        fontname="tiro",
+    )
+    page.insert_textbox(fitz.Rect(72, 730, 540, 744), "30 | Chapter 2", fontsize=8, fontname="tiro")
+    doc.save(source)
+    doc.close()
+
+    processor = PdfProcessor(AppConfig(provider_mode="fake", pdf_layout_mode="reflow"))
+    job = TranslationJob(input_path=source, output_dir=tmp_path, provider_mode="fake")
+    job.workspace_dir = tmp_path / "footnote-workspace"
+    segments = processor.extract_segments(job)
+    long_text = " ".join(f"contenido{i}" for i in range(320))
+    translations = {}
+    for segment in segments:
+        if "footnote" in segment.text:
+            translations[segment.id] = "i. Nota corta."
+        elif "Chapter" in segment.text:
+            translations[segment.id] = "30 | Capitulo 2"
+        else:
+            translations[segment.id] = long_text
+
+    processor.compose(job, segments, translations, [], output_path=output)
+
+    translated = fitz.open(output)
+    try:
+        first = translated[0]
+        blocks = [
+            fitz.Rect(block["bbox"])
+            for block in first.get_text("dict").get("blocks", [])
+            if block.get("type") == 0
+        ]
+        for i in range(len(blocks)):
+            for j in range(i + 1, len(blocks)):
+                inter = blocks[i] & blocks[j]
+                area = max(0.0, inter.width) * max(0.0, inter.height)
+                assert area < 4.0, f"text blocks overlap: {blocks[i]} vs {blocks[j]}"
+        page_text = first.get_text().replace("\xa0", " ")
+        assert "Nota corta" in page_text
+        assert "contenido0" in page_text
+    finally:
+        translated.close()
+
+
+def test_pdf_reflow_falls_back_when_obstacle_sits_mid_page(tmp_path):
+    source = tmp_path / "midblock-source.pdf"
+    output = tmp_path / "midblock-output.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(72, 72, 540, 260),
+        "Body paragraph one with plenty of words to become a body block for the plan.",
+        fontsize=10,
+        fontname="tiro",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 300, 540, 336),
+        "Figure 1-1. A small caption sitting in the middle of the page.",
+        fontsize=7,
+        fontname="tiro",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 380, 540, 560),
+        "Body paragraph two with plenty of words so the flow continues below the caption.",
+        fontsize=10,
+        fontname="tiro",
+    )
+    doc.save(source)
+    doc.close()
+
+    processor = PdfProcessor(AppConfig(provider_mode="fake", pdf_layout_mode="reflow"))
+    job = TranslationJob(input_path=source, output_dir=tmp_path, provider_mode="fake")
+    job.workspace_dir = tmp_path / "midblock-workspace"
+    segments = processor.extract_segments(job)
+    translations = {segment.id: f"ES {segment.text}" for segment in segments}
+
+    processor.compose(job, segments, translations, [], output_path=output)
+
+    import json
+
+    page_map = json.loads((job.workspace_dir / "reflow_page_map.json").read_text(encoding="utf-8"))
+    assert page_map[0]["mode"] == "fixed-fallback"
+
+
+def test_extract_page_text_metrics_ignores_monospace_spans(tmp_path):
+    path = tmp_path / "mono.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_textbox(
+        fitz.Rect(72, 200, 540, 260),
+        "Prose paragraph rendered in a serif face for the QA metrics.",
+        fontsize=11,
+        fontname="tiro",
+    )
+    page.insert_textbox(
+        fitz.Rect(72, 300, 540, 380),
+        "SELECT * FROM users WHERE id = 1;",
+        fontsize=8,
+        fontname="cour",
+    )
+    doc.save(path)
+    doc.close()
+
+    doc = fitz.open(path)
+    try:
+        sizes, _lines = extract_page_text_metrics(doc[0])
+    finally:
+        doc.close()
+
+    assert sizes, "expected prose sizes to be collected"
+    assert all(size >= 10.5 for size in sizes), f"monospace sizes leaked into metrics: {sizes}"
