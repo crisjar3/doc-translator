@@ -184,11 +184,23 @@ def print_results(results: list) -> int:
             print(f"  output: {result.output_path}")
         if result.qa_report_path:
             print(f"  qa: {result.qa_report_path}")
-        for warning in result.warnings:
-            print(f"  warning: {warning}")
+        print_warnings(result.warnings)
         if result.status in {"failed_final", "failed_retryable"}:
             exit_code = 1
     return exit_code
+
+
+def print_warnings(warnings: list[str], max_distinct: int = 20) -> None:
+    grouped: dict[str, int] = {}
+    for warning in warnings:
+        grouped[warning] = grouped.get(warning, 0) + 1
+    for index, (message, count) in enumerate(grouped.items()):
+        if index >= max_distinct:
+            remaining = len(grouped) - max_distinct
+            print(f"  ... {remaining} more distinct warning(s); see the QA report for details")
+            break
+        label = f"warning (x{count})" if count > 1 else "warning"
+        print(f"  {label}: {message}")
 
 
 def print_status(output_dir: Path, job_id: str | None) -> int:

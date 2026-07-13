@@ -6,6 +6,7 @@ from doc_translator.cli import (
     list_keys,
     list_models,
     mask_key,
+    print_warnings,
     resolved_provider_key,
 )
 from doc_translator.config import AppConfig, load_config, save_config
@@ -182,3 +183,19 @@ def test_list_models_single_provider(capsys):
 def test_list_models_unknown_provider(capsys):
     assert list_models("bogus") == 2
     assert "Unknown provider" in capsys.readouterr().out
+
+
+def test_print_warnings_groups_repeats(capsys):
+    print_warnings(["layout issue"] * 190 + ["other issue"])
+    out = capsys.readouterr().out
+    assert "warning (x190): layout issue" in out
+    assert "warning: other issue" in out
+    assert out.count("\n") == 2
+
+
+def test_print_warnings_caps_distinct_messages(capsys):
+    print_warnings([f"warning number {i}" for i in range(30)], max_distinct=20)
+    out = capsys.readouterr().out
+    assert "warning number 19" in out
+    assert "warning number 20" not in out
+    assert "10 more distinct warning(s)" in out
