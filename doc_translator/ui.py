@@ -5,6 +5,7 @@ import sys
 import threading
 from pathlib import Path
 
+from .catalog import PROVIDER_CATALOG, all_provider_modes
 from .config import AppConfig, load_config, save_config
 from .pipeline import (
     PipelineOptions,
@@ -218,16 +219,27 @@ class MainWindow(QMainWindow):
         settings.addRow("Salida", output_row)
 
         self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["deepseek", "auto", "local", "offline_mt", "fake"])
+        self.provider_combo.addItems(all_provider_modes())
         self.provider_combo.setCurrentText(self.cfg.provider_mode)
+        self.provider_combo.currentTextChanged.connect(self._on_provider_changed)
         settings.addRow("Proveedor", self.provider_combo)
 
-        self.api_key_edit = QLineEdit(self.cfg.deepseek_api_key)
-        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("DeepSeek API key")
-        settings.addRow("DeepSeek key", self.api_key_edit)
+        self.pdf_layout_combo = QComboBox()
+        self.pdf_layout_combo.addItem("Fluido (agrega paginas)", "reflow")
+        self.pdf_layout_combo.addItem("Fijo (mismas paginas)", "fixed")
+        layout_index = self.pdf_layout_combo.findData(self.cfg.pdf_layout_mode)
+        self.pdf_layout_combo.setCurrentIndex(max(0, layout_index))
+        self.pdf_layout_combo.setToolTip(
+            "Fluido conserva la jerarquia tipografica y crea paginas de continuacion cuando el texto crece."
+        )
+        settings.addRow("Layout PDF", self.pdf_layout_combo)
 
-        self.model_edit = QLineEdit(self.cfg.deepseek_model)
+        self.api_key_edit = QLineEdit(self._provider_api_key(self.cfg.provider_mode))
+        self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.api_key_edit.setPlaceholderText("API key del proveedor seleccionado")
+        settings.addRow("API key", self.api_key_edit)
+
+        self.model_edit = QLineEdit(self._provider_model(self.cfg.provider_mode))
         settings.addRow("Modelo", self.model_edit)
 
         self.local_url_edit = QLineEdit(self.cfg.local_base_url)
@@ -408,6 +420,42 @@ class MainWindow(QMainWindow):
             self.last_output_dir = Path(folder)
             self._sync_buttons()
 
+    def _provider_api_key(self, provider: str) -> str:
+        key = self.cfg.api_keys.get(provider, "")
+        if not key and provider == "deepseek":
+            key = self.cfg.deepseek_api_key
+        return key
+
+    def _provider_model(self, provider: str) -> str:
+        override = self.cfg.model_overrides.get(provider, "")
+        if override:
+            return override
+        spec = PROVIDER_CATALOG.get(provider)
+        if spec:
+            return spec.default_model
+        if provider == "local":
+            return self.cfg.local_model
+        return ""
+
+    @Slot(str)
+    def _on_provider_changed(self, provider: str) -> None:
+        self.api_key_edit.setText(self._provider_api_key(provider))
+        self.model_edit.setText(self._provider_model(provider))
+
+    def _store_provider_credentials(self, provider: str, api_key: str, model: str) -> None:
+        if provider in PROVIDER_CATALOG:
+            if api_key:
+                self.cfg.api_keys[provider] = api_key
+            if model:
+                self.cfg.model_overrides[provider] = model
+            if provider == "deepseek":
+                if api_key:
+                    self.cfg.deepseek_api_key = api_key
+                if model:
+                    self.cfg.deepseek_model = model
+        elif provider == "local" and model:
+            self.cfg.local_model = model
+
     @Slot()
     def start_translation(self) -> None:
         files = [Path(path) for path in self.file_list.paths()]
@@ -419,9 +467,14 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Falta salida", "Selecciona una carpeta de salida.")
             return
 
-        self.cfg.provider_mode = self.provider_combo.currentText()
-        self.cfg.deepseek_api_key = self.api_key_edit.text().strip()
-        self.cfg.deepseek_model = self.model_edit.text().strip() or self.cfg.deepseek_model
+        provider = self.provider_combo.currentText()
+        self.cfg.provider_mode = provider
+        self.cfg.pdf_layout_mode = self.pdf_layout_combo.currentData()
+        self._store_provider_credentials(
+            provider,
+            self.api_key_edit.text().strip(),
+            self.model_edit.text().strip(),
+        )
         self.cfg.local_base_url = self.local_url_edit.text().strip() or self.cfg.local_base_url
         self.cfg.offline_model_dir = self.offline_model_dir_edit.text().strip() or self.cfg.offline_model_dir
         self.cfg.offline_tokenizer = self.offline_tokenizer_edit.text().strip() or self.cfg.offline_tokenizer

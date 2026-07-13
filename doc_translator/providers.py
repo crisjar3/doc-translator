@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import urllib.error
 import urllib.request
@@ -8,6 +9,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .models import Segment, TranslationResult
+from .quality import translation_quality_issues
 
 
 class ProviderError(RuntimeError):
@@ -126,8 +128,41 @@ class LocalOpenAIProvider(OpenAICompatibleProvider):
         super().__init__(name="local", base_url=base_url, api_key=api_key, model=model, timeout_seconds=120)
 
 
+class SentencePieceNllbTokenizer:
+    def __init__(self, model_path: Path, source_language: str):
+        try:
+            import sentencepiece as spm  # type: ignore
+        except ImportError as exc:
+            raise ProviderError(
+                "sentencepiece is required for offline NLLB translation.",
+                retryable=False,
+            ) from exc
+        self.processor = spm.SentencePieceProcessor(model_file=str(model_path))
+        self.source_language = source_language
+
+    def encode(self, text: str) -> list[str]:
+        pieces = self.processor.encode(text, out_type=str)
+        return [self.source_language, *pieces, "</s>"]
+
+    def convert_ids_to_tokens(self, values):
+        return list(values)
+
+    def convert_tokens_to_ids(self, values):
+        return list(values)
+
+    def decode(self, pieces, skip_special_tokens: bool = True) -> str:
+        filtered = [
+            piece
+            for piece in pieces
+            if piece not in {"<s>", "</s>", "<pad>"}
+            and not (len(piece) == 8 and piece[3] == "_" and piece[:3].isalpha())
+        ]
+        return self.processor.decode(filtered)
+
+
 class OfflineNllbProvider:
     name = "offline_mt"
+    decoding_version = "decode-v2"
 
     def __init__(
         self,
@@ -146,7 +181,8 @@ class OfflineNllbProvider:
         self.compute_type = compute_type
         self.model = (
             f"nllb-ct2:{self.model_dir.resolve()}:{self.tokenizer_name}:"
-            f"{self.source_language}->{self.target_language}:{self.device}:{self.compute_type}"
+            f"{self.source_language}->{self.target_language}:{self.device}:{self.compute_type}:"
+            f"{self.decoding_version}"
         )
         self._translator = None
         self._tokenizer = None
@@ -158,33 +194,94 @@ class OfflineNllbProvider:
 
         translator = self._get_translator()
         tokenizer = self._get_tokenizer()
+        units: list[tuple[Segment, str]] = []
+        for segment in segments:
+            chunks = split_translation_units(segment.text)
+            units.extend((segment, chunk) for chunk in chunks)
         tokenized_sources = [
-            tokenizer.convert_ids_to_tokens(tokenizer.encode(segment.text))
-            for segment in segments
+            tokenizer.convert_ids_to_tokens(tokenizer.encode(source_text))
+            for _segment, source_text in units
         ]
-        target_prefix = [[self.target_language] for _ in segments]
+        target_prefix = [[self.target_language] for _ in units]
+        decoding_options = self._decoding_options(tokenized_sources)
         try:
-            results = translator.translate_batch(tokenized_sources, target_prefix=target_prefix)
+            results = translator.translate_batch(
+                tokenized_sources,
+                target_prefix=target_prefix,
+                **decoding_options,
+            )
         except RuntimeError as exc:
             if self._can_retry_on_cpu(exc):
                 self._translator = None
                 self.device = "cpu"
                 translator = self._get_translator()
-                results = translator.translate_batch(tokenized_sources, target_prefix=target_prefix)
+                results = translator.translate_batch(
+                    tokenized_sources,
+                    target_prefix=target_prefix,
+                    **decoding_options,
+                )
             else:
                 raise
+        if len(results) != len(units):
+            raise ProviderError(
+                f"Offline translator returned {len(results)} result(s) for {len(units)} translation unit(s).",
+                retryable=False,
+            )
 
-        translations: list[TranslationResult] = []
-        for segment, result in zip(segments, results):
+        translated_units: dict[str, list[str]] = {segment.id: [] for segment in segments}
+        for (segment, source_unit), result in zip(units, results):
             tokens = result.hypotheses[0]
             if tokens and tokens[0] == self.target_language:
                 tokens = tokens[1:]
             translated = tokenizer.decode(tokenizer.convert_tokens_to_ids(tokens), skip_special_tokens=True)
             translated = translated.strip()
             if not translated:
-                translated = segment.text
-            translations.append(TranslationResult(segment_id=segment.id, translated_text=translated))
+                translated = source_unit
+            issues = translation_quality_issues(source_unit, translated)
+            if issues:
+                raise ProviderError(
+                    f"Offline translation quality gate rejected segment {segment.id}: "
+                    + "; ".join(issues),
+                    retryable=False,
+                )
+            translated_units[segment.id].append(translated)
+
+        translations: list[TranslationResult] = []
+        for segment in segments:
+            translated = " ".join(translated_units[segment.id]).strip() or segment.text
+            issues = translation_quality_issues(segment.text, translated)
+            if issues:
+                raise ProviderError(
+                    f"Offline translation quality gate rejected segment {segment.id}: "
+                    + "; ".join(issues),
+                    retryable=False,
+                )
+            translations.append(
+                TranslationResult(
+                    segment_id=segment.id,
+                    translated_text=translated,
+                    provider_metadata={
+                        "actual_device": self._actual_device or self.device,
+                        "decoding_version": self.decoding_version,
+                        "translation_units": len(translated_units[segment.id]),
+                    },
+                )
+            )
         return translations
+
+    def _decoding_options(self, tokenized_sources: list[list[str]]) -> dict:
+        longest_source = max((len(tokens) for tokens in tokenized_sources), default=1)
+        max_decoding_length = min(1024, max(96, int(longest_source * 1.6) + 32))
+        return {
+            "beam_size": 2,
+            "repetition_penalty": 1.1,
+            "no_repeat_ngram_size": 4,
+            "disable_unk": True,
+            "max_input_length": 1024,
+            "max_decoding_length": max_decoding_length,
+            "max_batch_size": 64,
+            "batch_type": "examples",
+        }
 
     def _get_translator(self):
         if self._translator is not None:
@@ -221,6 +318,15 @@ class OfflineNllbProvider:
     def _get_tokenizer(self):
         if self._tokenizer is not None:
             return self._tokenizer
+        tokenizer_source = self._tokenizer_source()
+        sentencepiece_model = Path(tokenizer_source) / "sentencepiece.bpe.model"
+        if sentencepiece_model.exists():
+            self._tokenizer = SentencePieceNllbTokenizer(
+                sentencepiece_model,
+                self.source_language,
+            )
+            self._validate_tokenizer(self._tokenizer)
+            return self._tokenizer
         try:
             from transformers import AutoTokenizer  # type: ignore
         except ImportError as exc:
@@ -229,11 +335,23 @@ class OfflineNllbProvider:
                 retryable=False,
             ) from exc
         self._tokenizer = AutoTokenizer.from_pretrained(
-            self._tokenizer_source(),
+            tokenizer_source,
             src_lang=self.source_language,
-            fix_mistral_regex=True,
+            use_fast=False,
         )
+        self._validate_tokenizer(self._tokenizer)
         return self._tokenizer
+
+    def _validate_tokenizer(self, tokenizer) -> None:
+        probe = "Hello world."
+        tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(probe))
+        decoded = tokenizer.decode(tokenizer.convert_tokens_to_ids(tokens), skip_special_tokens=True)
+        if "\u0120" in tokens or "\u0120" in decoded or "\u2581" in decoded:
+            raise ProviderError(
+                "NLLB tokenizer produced incompatible whitespace tokens. "
+                "Use the SentencePiece tokenizer files from the converted NLLB model.",
+                retryable=False,
+            )
 
     def _device_candidates(self) -> list[str]:
         if self.device == "auto":
@@ -256,6 +374,50 @@ class OfflineNllbProvider:
         if self.tokenizer_name == "facebook/nllb-200-distilled-600M" and local_tokenizer_config.exists():
             return str(self.model_dir)
         return self.tokenizer_name
+
+
+def split_translation_units(text: str, max_chars: int = 420) -> list[str]:
+    cleaned = re.sub(
+        r"(?<=\w)[\u00ad\u2010\u2011\u2012-]\s*\n\s*(?=\w)",
+        "",
+        text.replace("\r", "\n"),
+    )
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return [text]
+
+    sentences = re.split(
+        r"(?<=[.!?])\s+(?=(?:[\"'([{]*[A-Z0-9\u00bf\u00a1]))",
+        cleaned,
+    )
+    units: list[str] = []
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if len(sentence) <= max_chars:
+            units.append(sentence)
+            continue
+        units.extend(split_long_translation_unit(sentence, max_chars))
+    return units or [cleaned]
+
+
+def split_long_translation_unit(text: str, max_chars: int) -> list[str]:
+    words = text.split()
+    chunks: list[str] = []
+    current: list[str] = []
+    current_length = 0
+    for word in words:
+        added = len(word) + (1 if current else 0)
+        if current and current_length + added > max_chars:
+            chunks.append(" ".join(current))
+            current = []
+            current_length = 0
+        current.append(word)
+        current_length += len(word) + (1 if len(current) > 1 else 0)
+    if current:
+        chunks.append(" ".join(current))
+    return chunks
 
 
 @dataclass(slots=True)

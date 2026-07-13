@@ -5,6 +5,7 @@ import sys
 import threading
 from pathlib import Path
 
+from .catalog import PROVIDER_CATALOG, all_provider_modes
 from .config import load_config, save_config
 from .models import QaFinding
 from .pipeline import PipelineOptions, TranslationPipeline, format_duration, fresh_output_dir
@@ -48,6 +49,15 @@ def main(argv: list[str] | None = None) -> int:
     configure = sub.add_parser("config", help="Save default app configuration.")
     add_provider_args(configure)
 
+    setkey = sub.add_parser("set-key", help="Save an API key for a provider into the unified key store.")
+    setkey.add_argument("--provider", required=True, choices=list(PROVIDER_CATALOG))
+    setkey.add_argument("--api-key", required=True)
+
+    sub.add_parser("keys", help="List which providers have an API key configured (masked).")
+
+    models = sub.add_parser("models", help="List available models per cloud provider.")
+    models.add_argument("--provider", choices=list(PROVIDER_CATALOG), default=None)
+
     args = parser.parse_args(argv)
     cfg = load_config()
 
@@ -56,6 +66,15 @@ def main(argv: list[str] | None = None) -> int:
         path = save_config(cfg)
         print(f"Config saved: {path}")
         return 0
+
+    if args.command == "set-key":
+        return set_key(cfg, args.provider, args.api_key)
+
+    if args.command == "keys":
+        return list_keys(cfg)
+
+    if args.command == "models":
+        return list_models(args.provider)
 
     if args.command == "status":
         return print_status(args.out, args.job_id)
@@ -130,9 +149,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def add_provider_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--provider", choices=["deepseek", "local", "offline_mt", "auto", "fake"], default=None)
-    parser.add_argument("--api-key", default=None, help="DeepSeek API key.")
+    parser.add_argument("--provider", choices=all_provider_modes(), default=None)
+    parser.add_argument("--api-key", default=None, help="API key for the selected cloud provider.")
     parser.add_argument("--model", default=None, help="Provider model name.")
+    parser.add_argument("--base-url", default=None, help="Override the base URL for the selected cloud provider.")
     parser.add_argument("--local-base-url", default=None)
     parser.add_argument("--offline-model-dir", default=None)
     parser.add_argument("--offline-tokenizer", default=None)
@@ -144,6 +164,7 @@ def add_provider_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-chars-per-batch", type=int, default=None)
     parser.add_argument("--max-segments-per-batch", type=int, default=None)
     parser.add_argument("--cloud-concurrency", type=int, default=None)
+    parser.add_argument("--pdf-layout", choices=["reflow", "fixed"], default=None)
 
 
 def console_job_started(job_id: str, storage_path: Path) -> None:
@@ -163,11 +184,23 @@ def print_results(results: list) -> int:
             print(f"  output: {result.output_path}")
         if result.qa_report_path:
             print(f"  qa: {result.qa_report_path}")
-        for warning in result.warnings:
-            print(f"  warning: {warning}")
+        print_warnings(result.warnings)
         if result.status in {"failed_final", "failed_retryable"}:
             exit_code = 1
     return exit_code
+
+
+def print_warnings(warnings: list[str], max_distinct: int = 20) -> None:
+    grouped: dict[str, int] = {}
+    for warning in warnings:
+        grouped[warning] = grouped.get(warning, 0) + 1
+    for index, (message, count) in enumerate(grouped.items()):
+        if index >= max_distinct:
+            remaining = len(grouped) - max_distinct
+            print(f"  ... {remaining} more distinct warning(s); see the QA report for details")
+            break
+        label = f"warning (x{count})" if count > 1 else "warning"
+        print(f"  {label}: {message}")
 
 
 def print_status(output_dir: Path, job_id: str | None) -> int:
@@ -279,7 +312,12 @@ def repair_pdf(output_dir: Path, job_id: str, output_path: Path | None, cfg) -> 
         print(f"Output: {target}")
         processor = PdfProcessor(cfg)
         repaired = processor.compose(job, segments, translations, findings, output_path=target)
-        metadata = qa_pdf(job.input_path, repaired, findings)
+        metadata = qa_pdf(
+            job.input_path,
+            repaired,
+            findings,
+            allow_page_growth=cfg.pdf_layout_mode == "reflow",
+        )
         metadata["repair"] = {
             "source_job_id": job.id,
             "segments": len(segments),
@@ -306,13 +344,78 @@ def jobs_db_path(output_dir: Path) -> Path:
     return output_dir.resolve() / ".doc_translator_jobs" / "jobs.sqlite"
 
 
+def mask_key(key: str) -> str:
+    if not key:
+        return "(not set)"
+    if len(key) <= 10:
+        return "*" * len(key)
+    return f"{key[:6]}...{key[-4:]}"
+
+
+def _set_provider_api_key(cfg, provider: str, api_key: str) -> None:
+    if provider in PROVIDER_CATALOG:
+        cfg.api_keys[provider] = api_key
+        if provider == "deepseek":
+            cfg.deepseek_api_key = api_key
+    else:
+        cfg.deepseek_api_key = api_key
+
+
+def resolved_provider_key(cfg, provider: str) -> str:
+    key = cfg.api_keys.get(provider, "")
+    if not key and provider == "deepseek":
+        key = cfg.deepseek_api_key
+    return key
+
+
+def set_key(cfg, provider: str, api_key: str) -> int:
+    _set_provider_api_key(cfg, provider, api_key)
+    path = save_config(cfg)
+    print(f"API key for {provider} saved: {mask_key(api_key)}")
+    print(f"Config: {path}")
+    return 0
+
+
+def list_keys(cfg) -> int:
+    print("Configured API keys:")
+    for key, spec in PROVIDER_CATALOG.items():
+        print(f"  {key:<10} {mask_key(resolved_provider_key(cfg, key)):<16} ({spec.label})")
+    return 0
+
+
+def list_models(provider: str | None = None) -> int:
+    if provider is not None and provider not in PROVIDER_CATALOG:
+        print(f"Unknown provider: {provider}. Choices: {', '.join(PROVIDER_CATALOG)}")
+        return 2
+    selected = [provider] if provider else list(PROVIDER_CATALOG)
+    for key in selected:
+        spec = PROVIDER_CATALOG[key]
+        print(f"{key} ({spec.label}):")
+        models = spec.available_models or (spec.default_model,)
+        for model in models:
+            marker = "*" if model == spec.default_model else " "
+            print(f"  {marker} {model}")
+        print(f"    default: {spec.default_model}")
+    return 0
+
+
 def apply_args(cfg, args) -> None:
     if getattr(args, "provider", None):
         cfg.provider_mode = args.provider
+    target = getattr(args, "provider", None) or cfg.provider_mode
     if getattr(args, "api_key", None):
-        cfg.deepseek_api_key = args.api_key
+        _set_provider_api_key(cfg, target, args.api_key)
     if getattr(args, "model", None):
-        cfg.deepseek_model = args.model
+        if target in PROVIDER_CATALOG:
+            cfg.model_overrides[target] = args.model
+            if target == "deepseek":
+                cfg.deepseek_model = args.model
+        elif target == "local":
+            cfg.local_model = args.model
+        else:
+            cfg.deepseek_model = args.model
+    if getattr(args, "base_url", None) and target in PROVIDER_CATALOG:
+        cfg.base_url_overrides[target] = args.base_url
     if getattr(args, "local_base_url", None):
         cfg.local_base_url = args.local_base_url
     if getattr(args, "offline_model_dir", None):
@@ -335,6 +438,8 @@ def apply_args(cfg, args) -> None:
         cfg.max_segments_per_batch = args.max_segments_per_batch
     if getattr(args, "cloud_concurrency", None) is not None:
         cfg.cloud_concurrency = args.cloud_concurrency
+    if getattr(args, "pdf_layout", None):
+        cfg.pdf_layout_mode = args.pdf_layout
 
 
 if __name__ == "__main__":

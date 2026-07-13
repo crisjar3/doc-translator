@@ -16,14 +16,16 @@ from .config import AppConfig
 from .models import JobResult, ProgressSnapshot, QaFinding, Segment, TranslationJob, stable_hash, write_json
 from .processors import DocxProcessor, PdfProcessor
 from .processors.base import DocumentProcessor, ProcessorError
+from .catalog import get_spec, is_catalog_provider
 from .providers import (
-    DeepSeekProvider,
     FakeProvider,
     LocalOpenAIProvider,
     OfflineNllbProvider,
+    OpenAICompatibleProvider,
     ProviderError,
     TranslatorProvider,
 )
+from .quality import hard_translation_issues, soft_translation_warnings
 from .qa import qa_docx, qa_pdf, write_qa_report
 from .storage import Storage
 
@@ -201,7 +203,9 @@ class TranslationPipeline:
             storage.update_job_status(job.id, job.status)
             self._raise_if_cancelled(job, storage, cancel_event, tracker)
 
-            translated_count = self._translate_segments(storage, job, segments, provider, tracker, cancel_event)
+            translated_count = self._translate_segments(
+                storage, job, segments, provider, tracker, cancel_event, findings
+            )
             translations = storage.translations_for_job(job.id)
 
             tracker.update("compose", "Componiendo documento de salida", percent_phase=0)
@@ -341,7 +345,9 @@ class TranslationPipeline:
         provider: TranslatorProvider,
         tracker: ProgressTracker,
         cancel_event: threading.Event | None,
+        findings: list[QaFinding] | None = None,
     ) -> int:
+        findings = findings if findings is not None else []
         job.status = "translating"
         storage.update_job_status(job.id, job.status)
         tracker.event("info", "translation_started", "Translation started.", {"provider": provider.name, "model": provider.model})
@@ -425,7 +431,7 @@ class TranslationPipeline:
 
         if self._should_run_batches_concurrently(provider):
             translated_count = self._translate_batches_concurrently(
-                storage, job, segments, batches, provider, tracker, cancel_event, translated_count
+                storage, job, segments, batches, provider, tracker, cancel_event, translated_count, findings
             )
             batches_done = len(batches)
             batches_failed = 0
@@ -458,6 +464,7 @@ class TranslationPipeline:
                 for result in results:
                     segment = next(s for s in batch if s.id == result.segment_id)
                     storage.set_translation(result)
+                    record_translation_warnings(result, findings)
                     if self.options.write_cache:
                         storage.put_cache(
                             segment.source_hash,
@@ -502,10 +509,10 @@ class TranslationPipeline:
         return translated_count
 
     def _should_run_batches_concurrently(self, provider: TranslatorProvider) -> bool:
-        return (
-            provider.name in {"deepseek", "local", "fake"}
-            and max(1, int(self.config.cloud_concurrency)) > 1
-        )
+        # Any cloud catalog provider (deepseek, glm, qwen, nvidia, ...) plus local/fake are
+        # stateless per call and safe to run in parallel. offline_mt keeps its single-model path.
+        parallelizable = is_catalog_provider(provider.name) or provider.name in {"local", "fake"}
+        return parallelizable and max(1, int(self.config.cloud_concurrency)) > 1
 
     def _translate_batches_concurrently(
         self,
@@ -517,7 +524,9 @@ class TranslationPipeline:
         tracker: ProgressTracker,
         cancel_event: threading.Event | None,
         translated_count: int,
+        findings: list[QaFinding] | None = None,
     ) -> int:
+        findings = findings if findings is not None else []
         max_workers = max(1, int(self.config.cloud_concurrency))
         max_workers = min(max_workers, len(batches))
         tracker.event(
@@ -581,6 +590,7 @@ class TranslationPipeline:
                     for result in task_result.results:
                         segment = segment_by_id[result.segment_id]
                         storage.set_translation(result)
+                        record_translation_warnings(result, findings)
                         if self.options.write_cache:
                             storage.put_cache(
                                 segment.source_hash,
@@ -663,6 +673,7 @@ class TranslationPipeline:
                 started = time.monotonic()
                 try:
                     results = provider.translate_segments(batch)
+                    validate_translation_batch(batch, results, provider)
                     duration_ms = int((time.monotonic() - started) * 1000)
                     worker_storage.record_provider_attempt(
                         job_id,
@@ -779,6 +790,7 @@ class TranslationPipeline:
             started = time.monotonic()
             try:
                 results = provider.translate_segments(batch)
+                validate_translation_batch(batch, results, provider)
                 duration_ms = int((time.monotonic() - started) * 1000)
                 storage.record_provider_attempt(
                     job.id,
@@ -900,22 +912,40 @@ class TranslationPipeline:
                 compute_type=self.config.offline_compute_type,
             )
         if mode == "auto":
-            if self.config.deepseek_api_key:
-                return DeepSeekProvider(
-                    api_key=self.config.deepseek_api_key,
-                    model=self.config.deepseek_model,
-                    base_url=self.config.deepseek_base_url,
-                )
-            return LocalOpenAIProvider(self.config.local_base_url, self.config.local_model)
-        return DeepSeekProvider(
-            api_key=self.config.deepseek_api_key,
-            model=self.config.deepseek_model,
-            base_url=self.config.deepseek_base_url,
-        )
+            mode = "deepseek" if self._resolve_api_key("deepseek") else "local"
+            if mode == "local":
+                return LocalOpenAIProvider(self.config.local_base_url, self.config.local_model)
+        return self._build_cloud_provider(mode)
+
+    def _build_cloud_provider(self, mode: str) -> TranslatorProvider:
+        spec = get_spec(mode)
+        if spec is None:
+            raise ProviderError(f"Unknown provider mode: {self.config.provider_mode}", retryable=False)
+        api_key = self._resolve_api_key(mode)
+        if not api_key:
+            raise ProviderError(
+                f"{spec.label} requires an API key. Set it with: "
+                f"doc-translator set-key --provider {mode} --api-key <key>",
+                retryable=False,
+            )
+        base_url = self.config.base_url_overrides.get(mode) or spec.base_url
+        model = self.config.model_overrides.get(mode) or spec.default_model
+        return OpenAICompatibleProvider(name=mode, base_url=base_url, api_key=api_key, model=model)
+
+    def _resolve_api_key(self, mode: str) -> str:
+        key = self.config.api_keys.get(mode, "")
+        if not key and mode == "deepseek":
+            key = self.config.deepseek_api_key
+        return key
 
     def _run_qa(self, input_path: Path, output_path: Path, findings: list[QaFinding]) -> dict:
         if output_path.suffix.lower() == ".pdf":
-            return qa_pdf(input_path, output_path, findings)
+            return qa_pdf(
+                input_path,
+                output_path,
+                findings,
+                allow_page_growth=self.config.pdf_layout_mode == "reflow",
+            )
         if output_path.suffix.lower() == ".docx":
             return qa_docx(output_path, findings, self.config.enable_word_qa)
         return {"qa": "skipped"}
@@ -1201,6 +1231,7 @@ def provider_config_fingerprint(config: AppConfig, provider: TranslatorProvider,
         "use_cache": options.use_cache,
         "write_cache": options.write_cache,
         "fresh": options.fresh,
+        "pdf_layout_mode": config.pdf_layout_mode,
     }
     return stable_hash(json.dumps(payload, sort_keys=True))
 
@@ -1223,6 +1254,57 @@ def fresh_output_dir(base_output_dir: Path, input_paths: list[Path]) -> Path:
 def slug_for_path(value: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-").lower()
     return slug[:80] or "document"
+
+
+def validate_translation_batch(batch: list[Segment], results: list, provider: TranslatorProvider) -> None:
+    source_by_id = {segment.id: segment.text for segment in batch}
+    result_ids = {result.segment_id for result in results}
+    missing = set(source_by_id) - result_ids
+    if missing:
+        raise ProviderError(
+            f"Provider quality gate found {len(missing)} missing translation result(s).",
+            retryable=provider.name != "offline_mt",
+        )
+    strict = provider.name == "offline_mt"
+    for result in results:
+        source = source_by_id.get(result.segment_id)
+        if source is None:
+            raise ProviderError(
+                f"Provider returned unexpected segment id: {result.segment_id}",
+                retryable=provider.name != "offline_mt",
+            )
+        hard = hard_translation_issues(source, result.translated_text)
+        if hard:
+            raise ProviderError(
+                f"Translation quality gate rejected segment {result.segment_id}: "
+                + "; ".join(hard),
+                retryable=provider.name != "offline_mt",
+            )
+        soft = soft_translation_warnings(source, result.translated_text)
+        if not soft:
+            continue
+        if strict:
+            # The offline NLLB path keeps the strict gate the heuristics were designed for.
+            raise ProviderError(
+                f"Translation quality gate rejected segment {result.segment_id}: "
+                + "; ".join(soft),
+                retryable=False,
+            )
+        # Cloud LLMs are trusted: keep the translation, surface heuristics as QA warnings.
+        result.warnings.extend(soft)
+
+
+def record_translation_warnings(result, findings: list[QaFinding]) -> None:
+    """Turn soft, non-fatal quality hints attached to a result into QA warnings."""
+    for warning in getattr(result, "warnings", None) or []:
+        findings.append(
+            QaFinding(
+                severity="warning",
+                kind="translation_quality_soft",
+                message=f"Segment {result.segment_id}: {warning}",
+                action="Heuristic flag only; the translation is usually fine. Review if needed.",
+            )
+        )
 
 
 def is_retryable_provider_error(exc: Exception, provider: TranslatorProvider) -> bool:

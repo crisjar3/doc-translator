@@ -7,6 +7,7 @@ from pathlib import Path
 from statistics import median
 
 from .models import QaFinding, TranslationJob, write_json
+from .quality import is_monospace_font, longest_repetition_run
 
 
 def qa_report_path(job: TranslationJob) -> Path:
@@ -43,7 +44,12 @@ def write_qa_report(
     return path
 
 
-def qa_pdf(input_path: Path, output_path: Path, findings: list[QaFinding]) -> dict:
+def qa_pdf(
+    input_path: Path,
+    output_path: Path,
+    findings: list[QaFinding],
+    allow_page_growth: bool = False,
+) -> dict:
     try:
         import fitz  # type: ignore
     except ImportError:
@@ -56,27 +62,42 @@ def qa_pdf(input_path: Path, output_path: Path, findings: list[QaFinding]) -> di
             "input_pages": input_doc.page_count,
             "output_pages": output_doc.page_count,
             "visual_render": "available",
+            "page_growth_allowed": allow_page_growth,
         }
         if input_doc.page_count != output_doc.page_count:
-            findings.append(
-                QaFinding(
-                    severity="error",
-                    kind="page_count_mismatch",
-                    message="Output PDF page count does not match input PDF page count.",
-                    action="Review composition and shard merge.",
+            if allow_page_growth and output_doc.page_count > input_doc.page_count:
+                metadata["continuation_pages"] = output_doc.page_count - input_doc.page_count
+            else:
+                findings.append(
+                    QaFinding(
+                        severity="error",
+                        kind="page_count_mismatch",
+                        message="Output PDF page count does not match input PDF page count.",
+                        action="Review composition and shard merge.",
+                    )
                 )
-            )
-        scan_pdf_visual_quality(input_doc, output_doc, findings)
+        scan_pdf_visual_quality(
+            input_doc,
+            output_doc,
+            findings,
+            compare_source_layout=not allow_page_growth,
+        )
         return metadata
     finally:
         input_doc.close()
         output_doc.close()
 
 
-def scan_pdf_visual_quality(input_doc, output_doc, findings: list[QaFinding]) -> None:
-    page_count = min(input_doc.page_count, output_doc.page_count)
-    for page_index in range(page_count):
-        input_sizes, _input_lines = extract_page_text_metrics(input_doc[page_index])
+def scan_pdf_visual_quality(
+    input_doc,
+    output_doc,
+    findings: list[QaFinding],
+    compare_source_layout: bool = True,
+) -> None:
+    for page_index in range(output_doc.page_count):
+        input_sizes = []
+        if compare_source_layout and page_index < input_doc.page_count:
+            input_sizes, _input_lines = extract_page_text_metrics(input_doc[page_index])
         output_sizes, output_lines = extract_page_text_metrics(output_doc[page_index])
         suspicious = [line for line in output_lines if suspicious_question_glyph(line)]
         if suspicious:
@@ -87,6 +108,20 @@ def scan_pdf_visual_quality(input_doc, output_doc, findings: list[QaFinding]) ->
                     page=page_index + 1,
                     message="Output PDF contains question-mark glyphs that look like broken Unicode symbols.",
                     action="Review Unicode rendering for bullets, accents, and inverted punctuation.",
+                )
+            )
+        repetition = longest_repetition_run(" ".join(output_lines))
+        if repetition and repetition.repetitions >= 4:
+            findings.append(
+                QaFinding(
+                    severity="error",
+                    kind="translation_repetition",
+                    page=page_index + 1,
+                    message=(
+                        f"Output contains repeated phrase {repetition.phrase!r} "
+                        f"{repetition.repetitions} consecutive times."
+                    ),
+                    action="Reject this output and translate the affected source segment again.",
                 )
             )
         if len(output_sizes) >= 12:
@@ -101,7 +136,7 @@ def scan_pdf_visual_quality(input_doc, output_doc, findings: list[QaFinding]) ->
                         action="Review visual consistency; sibling paragraphs or list items may have mismatched sizes.",
                     )
                 )
-        if len(input_sizes) >= 8 and len(output_sizes) >= 8:
+        if compare_source_layout and len(input_sizes) >= 8 and len(output_sizes) >= 8:
             input_median = median(input_sizes)
             output_median = median(output_sizes)
             if abs(input_median - output_median) > 2.2:
@@ -130,9 +165,15 @@ def extract_page_text_metrics(page) -> tuple[list[float], list[str]]:
             line_text = "".join(span.get("text", "") for span in line.get("spans", []))
             if line_text.strip():
                 lines.append(line_text)
+            line_bbox = line.get("bbox", block.get("bbox", (0, 0, 0, 0)))
+            in_body_zone = page.rect.height * 0.07 <= float(line_bbox[1]) <= page.rect.height * 0.88
             for span in line.get("spans", []):
                 text = span.get("text", "")
-                if not text.strip() or not any(ch.isalpha() for ch in text):
+                if not in_body_zone or not text.strip() or not any(ch.isalpha() for ch in text):
+                    continue
+                # Code listings legitimately use a smaller monospace face; comparing
+                # them against prose sizes produces false font-consistency warnings.
+                if is_monospace_font(str(span.get("font", ""))):
                     continue
                 size = float(span.get("size", 0))
                 if 6.0 <= size <= 13.5:
